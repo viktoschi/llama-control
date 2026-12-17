@@ -394,6 +394,9 @@ impl App {
         if ende_fertig {
             self.ende = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.ende.is_some() {
+            // ein minimiertes Fenster zeichnet nicht und der Kern weckt es nicht mehr: selbst wieder nachsehen
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.startmodell_aufnehmen();
         self.dateien_pruefen();
