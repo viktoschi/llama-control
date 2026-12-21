@@ -3,7 +3,7 @@
 **A native Windows app for running local LLMs with llama.cpp, with memory planning, automatic model switching and one
 endpoint for all your models.** Written in Rust (egui). No browser UI.
 
-[Deutsche Fassung](README.de.md) · [Download](https://github.com/viktoschi/llama-control/releases/latest) · [MIT license](LICENSE)
+[Deutsche Fassung](README.de.md) · [Download](https://github.com/viktoschi/llama-control/releases/latest) · [MITNC-1.0 license](LICENSE)
 
 ![Model view with memory plan](docs/models.png)
 

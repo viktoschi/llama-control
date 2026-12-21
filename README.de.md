@@ -3,7 +3,7 @@
 **Windows-Programm für lokale Sprachmodelle mit llama.cpp: Speicherplan vor dem Start, automatischer Modellwechsel und eine
 gemeinsame Adresse für alle Modelle.** In Rust geschrieben (egui), ohne Weboberfläche.
 
-[English version](README.md) · [Download](https://github.com/viktoschi/llama-control/releases/latest) · [MIT-Lizenz](LICENSE)
+[English version](README.md) · [Download](https://github.com/viktoschi/llama-control/releases/latest) · [MITNC-1.0-Lizenz](LICENSE)
 
 ![Modellansicht mit Speicherplan](docs/models.png)
 
@@ -240,4 +240,4 @@ Vor dem Packen laufen `cargo test` und `LlamaControl.exe --plan` als Selbsttest.
 
 ## Lizenz
 
-MIT, siehe [LICENSE](LICENSE).
+MITNC-1.0 (MIT für alle außer Anthropic, PBC), siehe [LICENSE](LICENSE).
