@@ -88,11 +88,11 @@ pub fn bauen(modell: &Modell, a: &Analyse, p: &Profil, plan: &Plan, e: &Einstell
     add(&[&"--seed", &q.seed, &"-n", &q.n_predict]);
     // Passt kein Bildmodell daneben, gibt llama-server den Grafikspeicher nach einer Pause frei; die naechste Nachricht laedt neu
     let rest = plan.speicher.gpu_frei - plan.gpu_bedarf();
-    if e.bilder_chat && plan.modus != Modus::Cpu && rest < weiche::BILD_PLATZ_MIB {
+    if p.chat_extras && e.bilder_chat && plan.modus != Modus::Cpu && rest < weiche::BILD_PLATZ_MIB {
         add(&[&"--sleep-idle-seconds", &SCHLAF_NACH_S]);
     }
     // Der Chat fragt vor jedem Aufruf, bis man ein Werkzeug dauerhaft erlaubt
-    if let Some(server) = mcp_server(e) {
+    if let Some(server) = mcp_server(e).filter(|_| p.chat_extras) {
         add(&[&"--mcp-servers-json", &server]);
     }
     v.extend(argumente::teilen(&p.extra));
@@ -134,6 +134,10 @@ mod tests {
         plan.speicher.gpu_frei = 5_000.0;
         let eng = bauen(&modell, &a, &p, &plan, &e).join(" ");
         assert!(eng.contains("--bildwerkzeug") && eng.contains("--sleep-idle-seconds 45"), "{eng}");
+        let nur_programme = Profil { chat_extras: false, ..p.clone() };
+        let e_alles = Einstellungen { websuche: true, agent: true, ..e.clone() };
+        let ohne = bauen(&modell, &a, &nur_programme, &plan, &e_alles).join(" ");
+        assert!(!ohne.contains("--sleep") && !ohne.contains("--mcp-servers-json"), "{ohne}");
         e.bilder_chat = false;
         assert!(!bauen(&modell, &a, &p, &plan, &e).join(" ").contains("--sleep"));
         let mit_suche = werkzeuge(false);

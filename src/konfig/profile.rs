@@ -95,6 +95,8 @@ pub struct Profil {
     pub cache_ram_mib: i32,
     /// auto | gpu | cpu
     pub bild_ort: String,
+    /// Websuche, Bilder und Agent im Browser-Chat; aus fuer Profile, die nur andere Programme benutzen
+    pub chat_extras: bool,
     /// zusaetzliche Argumente als Text
     pub extra: String,
 }
@@ -119,6 +121,7 @@ impl Default for Profil {
             cpu_share: 0.9,
             cache_ram_mib: 2048,
             bild_ort: "auto".into(),
+            chat_extras: true,
             extra: String::new(),
         }
     }

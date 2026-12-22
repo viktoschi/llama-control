@@ -102,11 +102,11 @@ fn plan_ausgeben(m: &Modell, a: &Analyse, ms: u128, speicher: &Speicher) {
     println!("  {}", startbefehl::als_text(&server, &startbefehl::bauen(m, a, &p, &plan, &konfig::einstellungen_laden())));
 }
 
-/// `--einrichten llama | modelle <Ordner> | litellm | comfy <Ordner> | entpacken <7z> <Ziel>`;
+/// `--einrichten llama | llama-version <Build> | selbstupdate <Modell> <Profil> | modelle <Ordner> | litellm | litellm-version <Version> | comfy <Ordner> | entpacken <7z> <Ziel>`;
 /// mit LLAMA_CONTROL_DATEN in einem Testordner
 #[cfg(debug_assertions)]
 fn einrichten(a: &[String]) {
-    use crate::{comfy, kern, litellm, pakete, startmodelle, vorgang::Vorgang};
+    use crate::{comfy, kern, litellm, pakete, selbstupdate, startmodelle, vorgang::Vorgang};
     use std::path::Path;
     let z = kern::Geteilt::default();
     let angabe = |i: usize| Path::new(a.get(i).map_or("", String::as_str));
@@ -116,6 +116,20 @@ fn einrichten(a: &[String]) {
             println!("{} {} {:?}", f.build, f.variante, f.pakete.iter().map(|p| &p.name).collect::<Vec<_>>());
             llamacpp::installieren(&llamacpp::herunterladen(&f, v)?)?;
             Ok(format!("{:?}", llamacpp::installierter_build()))
+        }
+        "llama-version" => {
+            let f = llamacpp::fassung(a[1].parse().map_err(|_| "Build als Zahl angeben")?)?;
+            println!("{:?}", f.pakete.iter().map(|p| &p.name).collect::<Vec<_>>());
+            llamacpp::installieren(&llamacpp::herunterladen(&f, v)?)?;
+            Ok(format!("{:?}", llamacpp::installierter_build()))
+        }
+        // neues Release laden, die eigene exe ersetzen und als neue Version mit diesem Modell und Profil starten
+        "selbstupdate" => {
+            let neu = selbstupdate::pruefen()?.ok_or("nichts Neues")?;
+            let exe = selbstupdate::einspielen(&neu, v)?;
+            let wieder = selbstupdate::Wieder { modell: Some((a[1].clone(), a[2].clone())), ..Default::default() };
+            selbstupdate::neu_starten(&exe, &wieder)?;
+            Ok(format!("v{} eingespielt", neu.version))
         }
         "modelle" => {
             konfig::ordner_setzen(|e| e.modell_ordner = a[1].clone());
@@ -136,6 +150,7 @@ fn einrichten(a: &[String]) {
             konfig::modelle_speichern(&d).map(|()| pfad.display().to_string())
         }
         "litellm" => litellm::einrichten(v, &z),
+        "litellm-version" => litellm::installieren(&a[1], &z),
         "comfy" => comfy::uebernehmen(angabe(1)),
         // gefundene Bildmodelle und ihre Arbeitsablaeufe, zum Pruefen mit ComfyUI
         "bildmodelle" => {

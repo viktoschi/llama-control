@@ -40,6 +40,8 @@ pub struct Zustand {
     pub port: u16,
     pub modell_id: Option<String>,
     pub modell_name: Option<String>,
+    /// Modell und Profil, wenn der laufende llama-server von hier gestartet wurde
+    pub eigen: Option<(String, String)>,
     /// beim Laden: Prozent und vergangene Sekunden
     pub fortschritt: u8,
     pub sekunden: u64,
@@ -425,6 +427,8 @@ impl Kern {
         let sekunden = self.gestartet.map_or(0, |g| g.elapsed().as_secs());
         let modell_ram = pid.map_or(0.0, speicher::ram_von_prozess);
         let pid = pid.or_else(|| self.kind.as_ref().map(Child::id));
+        let selbst = self.kind_laeuft();
+        let eigen = self.aktiv.as_ref().filter(|_| selbst).map(|(id, p)| (id.clone(), p.name.clone()));
         self.z.aendern(|z| {
             if (z.laeuft, z.bereit, z.schlaeft, &z.modell_id, z.fortschritt) != (laeuft, bereit, schlaeft, &modell_id, fortschritt) {
                 z.stand += 1;
@@ -436,6 +440,7 @@ impl Kern {
             z.port = port;
             z.modell_id = modell_id;
             z.modell_name = modell_name;
+            z.eigen = eigen;
             z.fortschritt = fortschritt;
             z.sekunden = sekunden;
             z.speicher = speicher;

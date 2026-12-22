@@ -46,7 +46,7 @@ pub fn begruessung(parameter: &Value, name: &str, anleitung: &str) -> Value {
     json!({
         "protocolVersion": parameter.get("protocolVersion").and_then(Value::as_str).unwrap_or(VERSION),
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": name, "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": {"name": name, "version": crate::selbstupdate::version()},
         "instructions": anleitung
     })
 }

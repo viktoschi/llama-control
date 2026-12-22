@@ -140,6 +140,11 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
         "An, wenn du Bilder im Chat möchtest. Belegt ein anderes Programm die Grafikkarte, fehlt der Platz und es malt nichts.",
     ),
     (
+        "Chat-Extras",
+        "Gilt nur für dieses Profil: Websuche, Bilder und Agent im Chat im Browser, so wie sie in den Einstellungen an sind. Aus für ein Profil, das nur andere Programme benutzen: dann entfällt auch die Schlafpause nach 45 Sekunden, und das Modell antwortet sofort. Gilt ab dem nächsten Start des Modells.",
+        "An, wenn du mit dem Modell im Browser chattest. Aus für Programme wie Sprachassistenten.",
+    ),
+    (
         "Agent-Modus",
         "Als Agent antwortet das Modell im Chat nicht nur, es kann auch Dateien lesen und schreiben. Das geht nur im Arbeitsordner, außer du setzt den zusätzlichen Haken zum Verlassen. Der Chat fragt vor jedem Zugriff, bis du ihn dauerhaft erlaubst. Gilt ab dem nächsten Start des Modells.",
         "Leg in den Arbeitsordner nur Kopien, denn das Modell kann Dateien dort überschreiben.",

@@ -15,11 +15,13 @@ use crate::prozess::{Anlauf, Dienstprozess};
 use crate::{konfig, system, threads, weiche};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static PROZESS: Dienstprozess = Dienstprozess::neu();
+/// nur ein Start oder eine Installation zur selben Zeit
+static STARTET: Mutex<()> = Mutex::new(());
 /// von Hand gestoppt: Neu einlesen startet LiteLLM dann nicht wieder
 static MANUELL_AUS: AtomicBool = AtomicBool::new(false);
 /// Name des Schluessels, mit dem sich Programme bei LiteLLM anmelden
@@ -104,16 +106,38 @@ pub fn stoppen() {
     PROZESS.beenden();
 }
 
+/// Haelt andere Starts auf, solange jemand an der Installation arbeitet
+fn sperre() -> MutexGuard<'static, ()> {
+    threads::sperren(&STARTET)
+}
+
+/// Ein eben gestartetes LiteLLM, bei dem noch offen ist, ob es laeuft
+struct Start {
+    pid: u32,
+    port: u16,
+    modelle: usize,
+}
+
 fn starten(z: &Geteilt, erzwingen: bool) {
-    /// nur ein Neustart zur selben Zeit
-    static STARTET: Mutex<()> = Mutex::new(());
-    let _sperre = threads::sperren(&STARTET);
+    let _sperre = sperre();
+    if let Some(s) = starten_gesperrt(z, erzwingen) {
+        let z = z.clone();
+        std::thread::spawn(move || abwarten(&z, &s));
+    }
+}
+
+/// None, wenn nichts zu starten war oder es nicht ging (dann steht der Grund im Protokoll)
+fn starten_gesperrt(z: &Geteilt, erzwingen: bool) -> Option<Start> {
     let e = konfig::einstellungen_laden();
     if !erzwingen && !e.litellm && pid().is_none() {
-        return;
+        return None;
     }
+    let nicht = |text: String, art| {
+        z.log(text, art);
+        None
+    };
     if !eingerichtet() {
-        return z.log(format!("LiteLLM fehlt in {}", ordner().display()), Art::Warn);
+        return nicht(format!("LiteLLM fehlt in {}", ordner().display()), Art::Warn);
     }
     let (konf, hinweise) = konfiguration(e.weiche_port);
     for h in hinweise {
@@ -122,15 +146,15 @@ fn starten(z: &Geteilt, erzwingen: bool) {
     let neu = format!("{konf:#}");
     let geaendert = std::fs::read_to_string(config_pfad()).unwrap_or_default() != neu;
     if geaendert && let Err(f) = konfig::text_speichern(&config_pfad(), &neu) {
-        return z.log(format!("LiteLLM-Konfiguration nicht geschrieben: {f}"), Art::Fehler);
+        return nicht(format!("LiteLLM-Konfiguration nicht geschrieben: {f}"), Art::Fehler);
     }
     let soll_laufen = !MANUELL_AUS.load(Ordering::Relaxed) && (geaendert || pid().is_none());
     if !erzwingen && !soll_laufen {
-        return;
+        return None;
     }
     stoppen();
     if let Some(wer) = port_belegt(e.litellm_port) {
-        return z.log(format!("LiteLLM startet nicht: Port {} ist von {wer} belegt.", e.litellm_port), Art::Fehler);
+        return nicht(format!("LiteLLM startet nicht: Port {} ist von {wer} belegt.", e.litellm_port), Art::Fehler);
     }
     let mut befehl = programm();
     befehl
@@ -143,27 +167,28 @@ fn starten(z: &Geteilt, erzwingen: bool) {
         .env("GENERIC_LOGGER_HEADERS", format!("{}={}", weiche::MELDE_KOPF, *weiche::MELDE_SCHLUESSEL))
         .envs(umgebung());
     match PROZESS.starten(&mut befehl, &log_pfad(), "LiteLLM-Start") {
-        Ok(pid) => anlauf_melden(z, pid, e.litellm_port, konf["model_list"].as_array().map_or(0, Vec::len)),
-        Err(f) => z.log(format!("LiteLLM startet nicht: {f}"), Art::Fehler),
+        Ok(pid) => Some(Start { pid, port: e.litellm_port, modelle: konf["model_list"].as_array().map_or(0, Vec::len) }),
+        Err(f) => nicht(format!("LiteLLM startet nicht: {f}"), Art::Fehler),
     }
 }
 
-/// Sagt im Protokoll, ob der Start geklappt hat, sobald es feststeht
-fn anlauf_melden(z: &Geteilt, pid: u32, port: u16, modelle: usize) {
-    let z = z.clone();
-    std::thread::spawn(move || {
-        let anlauf = PROZESS.abwarten(pid, Duration::from_secs(120), || system::port_pid(port).is_some());
-        let (text, art) = match anlauf {
-            Anlauf::Bereit => (format!("LiteLLM läuft auf Port {port} ({modelle} Modelle)"), Art::Info),
-            Anlauf::Beendet(ende) => {
-                let code = ende.code().unwrap_or(-1);
-                (format!("LiteLLM hat sich beim Start beendet (Code {code}). Grund siehe Reiter LiteLLM, „Protokoll“."), Art::Fehler)
-            }
-            Anlauf::Zeitablauf => (format!("LiteLLM antwortet nach zwei Minuten noch nicht auf Port {port}."), Art::Warn),
-            Anlauf::Ueberholt => return,
-        };
+/// Wartet, bis feststeht, ob der Start geklappt hat, und sagt es im Protokoll
+fn abwarten(z: &Geteilt, s: &Start) -> Anlauf {
+    let port = s.port;
+    let anlauf = PROZESS.abwarten(s.pid, Duration::from_secs(120), || system::port_pid(port).is_some());
+    let meldung = match &anlauf {
+        Anlauf::Bereit => Some((format!("LiteLLM läuft auf Port {port} ({} Modelle)", s.modelle), Art::Info)),
+        Anlauf::Beendet(ende) => {
+            let code = ende.code().unwrap_or(-1);
+            Some((format!("LiteLLM hat sich beim Start beendet (Code {code}). Grund siehe Reiter LiteLLM, „Protokoll“."), Art::Fehler))
+        }
+        Anlauf::Zeitablauf => Some((format!("LiteLLM antwortet nach zwei Minuten noch nicht auf Port {port}."), Art::Warn)),
+        Anlauf::Ueberholt => None,
+    };
+    if let Some((text, art)) = meldung {
         z.log(text, art);
-    });
+    }
+    anlauf
 }
 
 /// Wer den Port nach kurzer Wartezeit noch belegt (ein eben beendetes LiteLLM braucht einen Moment)

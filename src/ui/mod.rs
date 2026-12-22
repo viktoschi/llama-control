@@ -21,6 +21,7 @@ mod llamacpp;
 mod modell;
 mod ordner;
 mod rahmen;
+mod selbst;
 mod stil;
 
 use self::analysen::Analysen;
@@ -29,6 +30,7 @@ use self::dienste::{Dienst, Dienste};
 use self::elemente::*;
 use self::llamacpp::LlamaCpp;
 use self::ordner::OrdnerWahl;
+use self::selbst::Selbst;
 use crate::fenster::{self, Fenster, Wunsch};
 use crate::kern::{Art, Geteilt, Steuerung, Zustand};
 use crate::konfig::{self, Einstellungen, Modell, ModellDatei, Profil};
@@ -93,6 +95,7 @@ struct App {
     geladen: Arc<Mutex<Option<(usize, PathBuf)>>>,
     ordner: OrdnerWahl,
     llamacpp: LlamaCpp,
+    selbst: Selbst,
     dienste: Dienste,
 
     // Fenster
@@ -129,7 +132,7 @@ pub fn oeffnen(z: Geteilt, kern: Steuerung, fenster: Fenster, wuensche: Receiver
     let optionen = eframe::NativeOptions { viewport: ansicht, ..Default::default() };
     let erzeugen = move |cc: &eframe::CreationContext| {
         fenster.verbinden(cc.egui_ctx.clone());
-        App::neu(&cc.egui_ctx, z, kern, wuensche, versteckt)
+        App::neu(&cc.egui_ctx, z, kern, fenster, wuensche, versteckt)
     };
     eframe::run_native(konfig::NAME, optionen, Box::new(|cc| Ok(Box::new(erzeugen(cc)))))
 }
@@ -147,7 +150,7 @@ fn fehlende(modelle: &[Modell]) -> Vec<String> {
 }
 
 impl App {
-    fn neu(ctx: &egui::Context, z: Geteilt, kern: Steuerung, wuensche: Receiver<Wunsch>, versteckt: bool) -> App {
+    fn neu(ctx: &egui::Context, z: Geteilt, kern: Steuerung, fenster: Fenster, wuensche: Receiver<Wunsch>, versteckt: bool) -> App {
         let einst = konfig::einstellungen_laden();
         stil::schriften_laden(ctx);
         stil::anwenden(ctx, einst.dunkel);
@@ -158,6 +161,7 @@ impl App {
         let mut app = App {
             einrichtung_offen: daten.modelle.is_empty(),
             llamacpp: LlamaCpp::neu(z.clone(), kern.clone(), ordner.clone()),
+            selbst: Selbst::neu(z.clone(), fenster),
             dienste: Dienste::neu(z.clone(), ordner.clone()),
             z,
             kern,

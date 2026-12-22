@@ -37,6 +37,7 @@ mod felder;
 mod kodierung;
 mod netz;
 mod pakete;
+mod selbstupdate;
 mod prozess;
 mod speicher;
 mod system;
@@ -59,15 +60,24 @@ fn main() -> eframe::Result {
     if let Some(i) = argv.iter().position(|a| a == "--bilder") {
         return ui::bilder::rendern(&argv[i + 1], argv.get(i + 2).map_or("1200x780", String::as_str));
     }
+    // nach einem Update erst weitermachen, wenn die alte Version beendet ist
+    let nach_update = selbstupdate::Wieder::lesen(&argv);
+    if let Some((pid, _)) = &nach_update {
+        selbstupdate::warten_auf(*pid);
+    }
     if !erste_instanz() {
         // die laufende holt ihr Fenster nach vorn
         let port = konfig::modelle_laden().api_port;
         let _ = netz::agent_lokal(Duration::from_secs(2)).post(&format!("http://127.0.0.1:{port}/fenster")).send_empty();
         return Ok(());
     }
+    selbstupdate::aufraeumen();
     let (fenster, wuensche) = Fenster::neu();
     let (z, kern) = kern::starten(fenster.clone());
     dienste_starten(&z, &kern, &fenster);
+    if let Some((_, wieder)) = nach_update {
+        wieder.ausfuehren(&z, &kern);
+    }
     tray::starten(z.clone(), kern.clone(), fenster.clone());
     let versteckt = argv.iter().any(|a| a == "--versteckt");
     ui::oeffnen(z, kern, fenster, wuensche, versteckt)

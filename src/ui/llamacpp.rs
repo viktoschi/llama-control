@@ -15,6 +15,8 @@ use std::time::Duration;
 struct Stand {
     /// installierter Build
     lokal: Option<u32>,
+    /// aelterer Build, dessen Archiv noch da ist
+    vorige: Option<u32>,
     neueste: Option<Fassung>,
     aenderungen: Vec<Aenderung>,
 }
@@ -69,7 +71,9 @@ impl LlamaCpp {
 
     fn lokal_lesen(&self) {
         let lokal = llamacpp::installierter_build();
-        self.stand().lokal = lokal;
+        let vorige = lokal.and_then(llamacpp::voriger_build);
+        let mut s = self.stand();
+        (s.lokal, s.vorige) = (lokal, vorige);
     }
 
     /// Neueste Version und Aenderungen von GitHub holen; false bei einem Fehler
@@ -107,12 +111,21 @@ impl LlamaCpp {
         });
     }
 
-    /// Erstinstallation oder Update: laden, Server anhalten, entpacken, ein angehaltenes Modell wieder starten
+    /// Erstinstallation oder Update
     fn installieren(&self) {
+        let bekannt = self.stand().neueste.clone();
+        self.einspielen("llama.cpp wird vorbereitet …", move || bekannt.map_or_else(llamacpp::neueste_fassung, Ok));
+    }
+
+    /// Wieder die vorige Version, falls mit der neuen etwas nicht laeuft
+    fn zurueck(&self, build: u32) {
+        self.einspielen(&format!("b{build} wird vorbereitet …"), move || llamacpp::fassung(build));
+    }
+
+    fn einspielen(&self, text: &str, fassung: impl FnOnce() -> Result<Fassung, String> + Send + 'static) {
         let h = self.clone();
-        self.vorgang.starten("llama.cpp wird vorbereitet …", move |v| {
-            let bekannt = h.stand().neueste.clone();
-            let ergebnis = bekannt.map_or_else(llamacpp::neueste_fassung, Ok).and_then(|f| h.laden_und_installieren(f, v));
+        self.vorgang.starten(text, move |v| {
+            let ergebnis = fassung().and_then(|f| h.laden_und_installieren(f, v));
             if let Err(e) = &ergebnis {
                 h.z.log(format!("llama.cpp: {e}"), Art::Fehler);
             }
@@ -120,10 +133,12 @@ impl LlamaCpp {
         });
     }
 
+    /// Laden, Server anhalten, entpacken, ein angehaltenes Modell wieder starten
     fn laden_und_installieren(&self, f: Fassung, v: &Vorgang) -> Ergebnis {
         const FRIST: Duration = Duration::from_secs(60);
         let pakete = llamacpp::herunterladen(&f, v)?;
         let build = f.build;
+        let vorher = self.stand().lokal.filter(|b| *b != build);
         v.schritt(format!("llama.cpp b{build} wird installiert …"));
         let lief = self.z.lesen().laeuft;
         if lief {
@@ -134,22 +149,43 @@ impl LlamaCpp {
         hilfsmodelle::alle_beenden();
         let installiert = llamacpp::installieren(&pakete);
         self.lokal_lesen();
+        let startet_nicht = installiert.is_ok() && !self.installiert();
+        let mut zurueck = None;
+        if startet_nicht && let Some(alt) = vorher {
+            self.z.log(format!("llama.cpp b{build} startet nicht, zurück auf b{alt}"), Art::Warn);
+            let alte = llamacpp::fassung(alt).and_then(|f| llamacpp::herunterladen(&f, v));
+            let _ = alte.and_then(|p| llamacpp::installieren(&p));
+            self.lokal_lesen();
+            zurueck = self.installiert().then_some(alt);
+        }
         // auch nach einem Fehler: dann laeuft wieder die alte Fassung
         let neustart = lief.then(|| self.kern.ausfuehren(Befehl::Neustart, FRIST));
         installiert.map_err(|e| format!("Installation fehlgeschlagen: {e}"))?;
+        if let Some(alt) = zurueck {
+            return Err(format!("b{build} startet nicht (meist ist der Grafiktreiber zu alt), deshalb ist wieder b{alt} da."));
+        }
         if !self.installiert() {
             return Err("llama.cpp ist entpackt, startet aber nicht. Meist ist der Grafiktreiber zu alt.".into());
         }
+        // das neue und das bisherige Archiv reichen, um hin- und zurueckzuwechseln
+        llamacpp::aufraeumen(&std::iter::once(build).chain(vorher).collect::<Vec<_>>());
+        self.lokal_lesen();
         {
             let mut s = self.stand();
-            s.neueste = Some(f);
+            // beim Zurueckgehen bleibt die neueste bekannt
+            if s.neueste.as_ref().is_none_or(|n| n.build < build) {
+                s.neueste = Some(f);
+            }
             s.aenderungen.clear();
         }
         self.z.log(format!("llama.cpp b{build} installiert"), Art::Ok);
         Ok(match neustart {
             None => format!("llama.cpp b{build} ist installiert."),
             Some(Ok(_)) => format!("llama.cpp b{build} ist installiert, das Modell startet wieder."),
-            Some(Err(e)) => format!("llama.cpp b{build} ist installiert, aber das Modell startet nicht: {e}"),
+            Some(Err(e)) => {
+                let weg = vorher.filter(|a| *a < build).map(|a| format!(" „Zurück zu b{a}“ holt die bisherige wieder."));
+                format!("llama.cpp b{build} ist installiert, aber das Modell startet nicht: {e}{}", weg.unwrap_or_default())
+            }
         })
     }
 
@@ -174,9 +210,9 @@ impl LlamaCpp {
     }
 
     pub fn zeigen(&self, ui: &mut egui::Ui) {
-        let (lokal, neueste, update) = {
+        let (lokal, vorige, neueste, update) = {
             let s = self.stand();
-            (s.lokal, s.neueste.clone(), s.update().map(|n| n.build))
+            (s.lokal, s.vorige, s.neueste.clone(), s.update().map(|n| n.build))
         };
         let frei = self.vorgang.frei();
         karte(ui, |ui| {
@@ -195,9 +231,15 @@ impl LlamaCpp {
                 let text = update.map(|b| format!("Auf b{b} aktualisieren")).or(lokal.is_none().then(|| "Installieren".into()));
                 if let Some(text) = text {
                     let hilfe = "Ein laufendes Modell wird dafür angehalten und danach wieder gestartet. \
-                                 Die alte llama-server.exe bleibt als .alt daneben liegen.";
+                                 Die bisherige Version bleibt aufgehoben, „Zurück“ holt sie wieder.";
                     if hauptknopf(ui, frei, symbol::HERUNTERLADEN, &text).on_hover_text(hilfe).clicked() {
                         self.installieren();
+                    }
+                }
+                if let Some(b) = vorige {
+                    let hilfe = "Installiert wieder die vorige Version, falls mit dieser etwas nicht läuft.";
+                    if knopf(ui, frei, Some(symbol::ZURUECK), &format!("Zurück zu b{b}")).on_hover_text(hilfe).clicked() {
+                        self.zurueck(b);
                     }
                 }
                 if symbolknopf(ui, frei, symbol::NEU_LADEN, "Jetzt nach neuer Version sehen").clicked() {

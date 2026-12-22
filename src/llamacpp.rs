@@ -87,6 +87,12 @@ pub fn neueste_fassung() -> Result<Fassung, String> {
     passend.ok_or("Für diesen PC gibt es kein passendes Paket.".into())
 }
 
+/// Das Release mit genau diesem Build, um zu ihm zurueckzugehen
+pub fn fassung(build: u32) -> Result<Fassung, String> {
+    let r = pakete::github(PROJEKT, &format!("releases/tags/b{build}")).map_err(|e| format!("GitHub nicht erreichbar: {e}"))?;
+    Fassung::aus(Release::lesen(&r)).ok_or(format!("b{build} hat kein passendes Paket."))
+}
+
 /// Pakete fuer diesen Rechner: CUDA in der hoechsten Fassung, die der Treiber kann, sonst Vulkan.
 /// Innerhalb einer Hauptversion laufen neuere CUDA-Fassungen auch mit etwas aelteren Treibern.
 fn pakete_waehlen(r: &Release, build: u32, treiber: Option<u32>, laufzeit: Option<u32>) -> Option<(Vec<Paket>, String)> {
@@ -177,10 +183,63 @@ fn installieren_nach(pakete: &[PathBuf], ziel: &Path) -> Result<(), String> {
     })
 }
 
+// ---------------------------------------------------------------- Alte Archive
+
+/// Build eines Archivs von llama.cpp (llama-b13569-bin-win-….zip)
+fn archiv_build(pfad: &Path) -> Option<u32> {
+    let (build, rest) = pfad.file_name()?.to_str()?.strip_prefix("llama-b")?.split_once('-')?;
+    (rest.starts_with("bin-win-") && rest.ends_with(".zip")).then(|| build.parse().ok())?
+}
+
+/// Der naechstaeltere Build, dessen Archiv noch in `updates` liegt: dahin geht es zurueck
+pub fn voriger_build(lokal: u32) -> Option<u32> {
+    voriger_in(&pakete::ablage(), lokal)
+}
+
+fn voriger_in(ordner: &Path, lokal: u32) -> Option<u32> {
+    system::dateien_in(ordner).filter_map(|p| archiv_build(&p)).filter(|b| *b < lokal).max()
+}
+
+/// Archive anderer Builds loeschen (je rund 230 MB); die genannten bleiben zum Hin- und Zurueckwechseln
+pub fn aufraeumen(behalten: &[u32]) {
+    aufraeumen_in(&pakete::ablage(), behalten);
+}
+
+fn aufraeumen_in(ordner: &Path, behalten: &[u32]) {
+    for p in system::dateien_in(ordner) {
+        if archiv_build(&p).is_some_and(|b| !behalten.contains(&b)) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn zurueck_und_aufraeumen() {
+        let ordner = std::env::temp_dir().join(format!("llama_control_archive_{}", std::process::id()));
+        std::fs::create_dir_all(&ordner).unwrap();
+        let namen = [
+            "cudart-llama-bin-win-cuda-13.5-x64.zip",
+            "llama-b5-bin-win-cuda-13.5-x64.zip",
+            "llama-b7-bin-win-cuda-13.5-x64.zip",
+            "llama-b9-bin-win-cuda-13.5-x64.zip",
+            "uv-x86_64-pc-windows-msvc.zip",
+        ];
+        for n in namen {
+            std::fs::write(ordner.join(n), "").unwrap();
+        }
+        assert_eq!(voriger_in(&ordner, 9), Some(7));
+        assert_eq!(voriger_in(&ordner, 5), None);
+        aufraeumen_in(&ordner, &[9, 7]);
+        let mut uebrig: Vec<String> = system::dateien_in(&ordner).map(|p| p.file_name().unwrap().to_string_lossy().into()).collect();
+        uebrig.sort();
+        assert_eq!(uebrig, [namen[0], namen[2], namen[3], namen[4]]);
+        std::fs::remove_dir_all(&ordner).unwrap();
+    }
 
     #[test]
     fn installieren_ersetzt_und_stellt_bei_fehler_wieder_her() {

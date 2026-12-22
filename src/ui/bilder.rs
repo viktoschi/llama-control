@@ -87,7 +87,7 @@ pub fn rendern(ordner: &str, groesse: &str) -> eframe::Result {
         let (_, wuensche) = std::sync::mpsc::channel();
         let z = Geteilt::default();
         z.aendern(|z| *z = beispiel(false));
-        let mut app = App::neu(&cc.egui_ctx, z, Steuerung::ohne_kern(), wuensche, false);
+        let mut app = App::neu(&cc.egui_ctx, z, Steuerung::ohne_kern(), crate::fenster::Fenster::neu().0, wuensche, false);
         app.bilder = Some(lauf);
         app
     };

@@ -29,12 +29,13 @@ impl App {
         ui.add_space(8.0);
         let plan = self.plan(z);
         let analyse = self.analysen.gelungene(&modell);
+        let extras = self.einst.websuche || self.einst.bilder_chat || self.einst.agent;
         let p = &mut self.profil;
         egui::ScrollArea::vertical().id_salt("modell").auto_shrink([false, false]).show(ui, |ui| {
             if let (Some(plan), Some(a)) = (&plan, analyse) {
                 speicherplan(ui, plan, a);
             }
-            wichtiges(ui, p, analyse);
+            wichtiges(ui, p, analyse, extras);
             klappkarte(ui, "Weitere Einstellungen", "", false, |ui| {
                 laden(ui, p, analyse);
                 sampling(ui, p, &modell);
@@ -313,7 +314,7 @@ fn kontext_hinweis(ui: &mut egui::Ui, plan: &Plan) {
 // ---------------------------------------------------------------- Werte des Profils
 
 /// Was man wirklich einstellt
-fn wichtiges(ui: &mut egui::Ui, p: &mut Profil, a: Option<&Analyse>) {
+fn wichtiges(ui: &mut egui::Ui, p: &mut Profil, a: Option<&Analyse>, extras: bool) {
     // solange die Analyse fehlt, nur das zeigen, was fuer jedes Modell gilt
     let unbekannt = Analyse::default();
     let a = a.unwrap_or(&unbekannt);
@@ -333,6 +334,9 @@ fn wichtiges(ui: &mut egui::Ui, p: &mut Profil, a: Option<&Analyse>) {
             segmente(ui, &mut p.modus, if a.ist_moe() { &wahl } else { &wahl[..3] });
         });
         zeile(ui, "Denken", |ui| schalter(ui, &mut p.denken, "vor der Antwort nachdenken"));
+        if extras {
+            zeile(ui, "Chat-Extras", |ui| schalter(ui, &mut p.chat_extras, "Websuche, Bilder und Agent im Browser-Chat"));
+        }
     });
 }
 

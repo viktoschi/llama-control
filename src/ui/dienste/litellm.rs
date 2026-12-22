@@ -17,6 +17,8 @@ use std::time::Duration;
 #[derive(Default)]
 struct Stand {
     installiert: Option<String>,
+    /// Versionen, die hier nicht gestartet sind
+    gescheitert: Vec<String>,
     /// von PyPI; leer, bis die Liste einmal da war
     versionen: Vec<Version>,
     /// warum sie sich zuletzt nicht holen liess
@@ -58,7 +60,9 @@ impl LiteLlm {
     /// Dauert einen Moment, weil Python dafuer startet
     fn installiert_lesen(&self) {
         let version = litellm::version_installiert();
-        self.stand().installiert = version;
+        let gescheitert = konfig::einstellungen_laden().litellm_gescheitert;
+        let mut s = self.stand();
+        (s.installiert, s.gescheitert) = (version, gescheitert);
     }
 
     /// false, wenn PyPI nicht antwortet; eine schon geholte Liste bleibt dann stehen
@@ -78,7 +82,7 @@ impl LiteLlm {
     /// Empfohlene Version, wenn sie neuer ist als die installierte
     pub fn update(&self) -> Option<String> {
         let s = self.stand();
-        litellm::update_fuer(s.installiert.as_ref()?, &s.versionen).map(|v| v.nummer.clone())
+        litellm::update_fuer(s.installiert.as_ref()?, &s.versionen, &s.gescheitert).map(|v| v.nummer.clone())
     }
 
     /// Arbeit im Hintergrund, nach der eine andere Version installiert sein kann
@@ -194,11 +198,11 @@ impl Dienste {
 
     fn litellm_version(&mut self, ui: &mut egui::Ui) {
         let update = self.litellm.update();
-        let (installiert, versionen, fehler) = {
+        let (installiert, gescheitert, versionen, fehler) = {
             let s = self.litellm.stand();
-            (s.installiert.clone(), s.versionen.clone(), s.fehler.clone())
+            (s.installiert.clone(), s.gescheitert.clone(), s.versionen.clone(), s.fehler.clone())
         };
-        let empfohlen = litellm::empfohlen(&versionen).map(|v| v.nummer.clone());
+        let empfohlen = litellm::empfohlen(&versionen, &gescheitert).map(|v| v.nummer.clone());
         karte(ui, |ui| {
             ui.horizontal(|ui| {
                 titel(ui, "Version");
@@ -233,6 +237,9 @@ impl Dienste {
                             text += zusatz;
                         }
                     }
+                    if gescheitert.contains(&v.nummer) {
+                        text += "  startete nicht";
+                    }
                     (v.nummer.clone(), text)
                 };
                 let anzeige = wahl.clone();
@@ -259,7 +266,8 @@ impl Dienste {
             hinweis(
                 ui,
                 "Im März 2026 gab es verseuchte Versionen, die nach Stunden entdeckt wurden. Nach jedem Update prüft Llama Control deshalb \
-                 auf fremde .pth-Dateien und lässt LiteLLM aus, wenn es welche findet.",
+                 auf fremde .pth-Dateien und lässt LiteLLM aus, wenn es welche findet. Startet eine neue Version nicht, kommt von allein die vorige \
+                 zurück.",
             );
         });
     }

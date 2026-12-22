@@ -9,6 +9,8 @@ use eframe::egui;
 
 impl App {
     pub(super) fn einstellungen(&mut self, ui: &mut egui::Ui) {
+        // oben, weil der Hinweis „verfügbar“ im Reiter hierher fuehrt
+        self.selbst.zeigen(ui);
         karte(ui, |ui| self.chat(ui));
         karte(ui, |ui| self.modelle_verwalten(ui));
         self.llamacpp.zeigen(ui);

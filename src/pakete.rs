@@ -60,8 +60,17 @@ pub fn datum(v: &Value, feld: &str) -> String {
 
 /// Antwort der GitHub-API fuer ein Projekt
 pub fn github(projekt: &str, pfad: &str) -> Result<Value, String> {
-    let url = format!("https://api.github.com/repos/{projekt}/{pfad}");
+    let url = format!("{}/repos/{projekt}/{pfad}", github_adresse());
     netz::json(netz::agent(Duration::from_secs(30)).get(&url).header("Accept", "application/vnd.github+json").call())
+}
+
+/// Zum Testen (Debug-Builds) laesst sich mit LLAMA_TEST_GITHUB ein nachgebautes GitHub angeben
+fn github_adresse() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(adresse) = std::env::var("LLAMA_TEST_GITHUB") {
+        return adresse;
+    }
+    "https://api.github.com".into()
 }
 
 pub fn neuestes_release(projekt: &str) -> Result<Release, String> {
@@ -80,9 +89,14 @@ pub fn zahlen(version: &str) -> Vec<u64> {
 
 // ---------------------------------------------------------------- Laden
 
+/// Hier liegen heruntergeladene Pakete
+pub fn ablage() -> PathBuf {
+    konfig::daten_ordner().join("updates")
+}
+
 /// Laedt das Paket in den Ordner `updates`. Liegt es dort schon unversehrt, wird es genommen.
 pub fn holen(p: &Paket, v: &Vorgang) -> Result<PathBuf, String> {
-    holen_nach(p, &konfig::daten_ordner().join("updates"), v)
+    holen_nach(p, &ablage(), v)
 }
 
 /// Wie `holen`, in einen bestimmten Ordner
@@ -108,7 +122,9 @@ pub fn holen_nach(p: &Paket, ordner: &Path, v: &Vorgang) -> Result<PathBuf, Stri
 
 /// Schreibt die Datei und gibt ihre Pruefsumme zurueck
 fn herunterladen(p: &Paket, teil: &Path, v: &Vorgang) -> Result<String, String> {
-    let mut r = netz::agent(Duration::from_secs(4 * 3600)).get(&p.url).call().map_err(|e| format!("Download fehlgeschlagen: {e}"))?;
+    // haengt die Verbindung, nicht stundenlang warten: nach einer Minute ohne Daten ist Schluss
+    let anfrage = netz::agent(Duration::from_secs(4 * 3600)).get(&p.url).config().timeout_per_read(Some(Duration::from_secs(60))).build();
+    let mut r = anfrage.call().map_err(|e| format!("Download fehlgeschlagen: {e}"))?;
     let leser = r.body_mut().with_config().limit(8 * 1024 * 1024 * 1024).reader();
     let mut datei = std::fs::File::create(teil).map_err(|e| e.to_string())?;
     let mut geladen = 0;

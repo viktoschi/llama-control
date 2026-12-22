@@ -6,6 +6,8 @@ cd /d "%~dp0"
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 set CARGO_BUILD_JOBS=6
 set ART=--release
+rem die Release-Nummern holen, aus ihnen wird die Version dieses Stands (build.rs)
+git fetch --tags --quiet 2>nul
 if /i "%~1"=="debug" set ART=
 start "" /belownormal /b /wait cmd /c "cargo build %ART% > build.log 2>&1"
 echo EXIT %ERRORLEVEL% >> build.log

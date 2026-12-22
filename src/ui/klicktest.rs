@@ -391,7 +391,7 @@ impl Probe {
         let (steuerung, befehle) = Steuerung::aufzeichnen();
         let (_, wuensche) = std::sync::mpsc::channel();
         let z = Geteilt::default();
-        let app = App::neu(&ctx, z.clone(), steuerung, wuensche, false);
+        let app = App::neu(&ctx, z.clone(), steuerung, crate::fenster::Fenster::neu().0, wuensche, false);
         let mut p = Probe { ctx, app, z, befehle: Box::new(befehle), knoten: Vec::new(), zeit: 0.0 };
         p.speicher(20_000.0);
         p

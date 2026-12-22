@@ -36,6 +36,8 @@ pub struct Einstellungen {
     /// LiteLLM mit der Steuerung starten
     pub litellm: bool,
     pub litellm_port: u16,
+    /// LiteLLM-Versionen, die hier nicht gestartet sind; sie werden nicht mehr empfohlen
+    pub litellm_gescheitert: Vec<String>,
     /// Info-Symbole und Einfuehrungen zeigen
     pub hilfe: bool,
     /// Reiter, deren Einfuehrung mit „Verstanden“ geschlossen wurde
@@ -64,6 +66,7 @@ impl Default for Einstellungen {
             arbeitsordner: String::new(),
             litellm: true,
             litellm_port: 4000,
+            litellm_gescheitert: Vec::new(),
             hilfe: true,
             hilfe_gelesen: Vec::new(),
             llama_ordner: String::new(),

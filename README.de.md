@@ -40,13 +40,25 @@ Fenster schließen = weiter im **Infobereich** neben der Uhr
 Modell wechseln, Mit Windows starten, Dunkler Modus, Beenden. Linksklick öffnet das Fenster.
 Eine zweite Instanz holt nur das Fenster der ersten nach vorn.
 
-Das Fenster hat oben vier Reiter: **Modelle**, **llama.cpp** (Version und Update), **LiteLLM** und **ComfyUI**.
-Nach neuen Versionen von llama.cpp und LiteLLM sieht es beim Start und einmal am Tag; dann steht unter dem Reiter „… verfügbar“.
+Das Fenster hat oben vier Reiter: **Modelle**, **LiteLLM**, **ComfyUI** und **Einstellungen** (Llama Control und llama.cpp
+mit Version und Update, Chat, Laden und Entladen).
+Nach neuen Versionen von llama.cpp, LiteLLM, ComfyUI und sich selbst sieht es beim Start und einmal am Tag; dann steht unter dem
+Reiter „… verfügbar“. Installiert wird erst auf Klick.
 Unter jedem Namen steht der Zustand, rechts daneben GPU- und RAM-Belegung. Unten zeigt eine Zeile die letzte Meldung; ein Klick auf den Pfeil öffnet das Protokoll.
 
 Ist Port 8099 schon belegt (etwa von einer zweiten, alten Steuerung), zeigt Llama Control das unten rechts an.
 
 Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --versteckt`.
+
+## Updates und der Weg zurück
+
+- **Llama Control** lädt sein neues Release, prüft die SHA-256-Prüfsumme, ersetzt die exe und startet neu. Ein laufendes
+  Modell (mit seinem Profil), LiteLLM und ComfyUI laufen danach wieder.
+- **llama.cpp:** Die vorige Fassung bleibt aufgehoben. Startet die neue gar nicht, kommt von allein die alte zurück, und
+  „Zurück zu b…“ holt sie jederzeit. Ältere Downloads werden gelöscht.
+- **LiteLLM:** Startet eine neue Version nicht, stellt Llama Control die vorige samt allen Paketen wieder her und empfiehlt
+  die fehlgeschlagene nicht noch einmal.
+- **Downloads:** Kommt eine Minute lang nichts mehr an, bricht der Download mit einer Meldung ab, statt stundenlang zu warten.
 
 ## Funktionen
 
@@ -69,6 +81,8 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
   Verlassen darf es ihn nur mit einem eigenen Haken, der auch Befehle erlaubt und beim Ausschalten verfällt. Die Werkzeuge sind ein eigener MCP-Server statt `--tools`, denn die kennen keine Ordnergrenze.
 - **Bilder im Chat:** Das Textmodell lässt ComfyUI malen, das Bild erscheint im Chat (`--bildwerkzeug`). Passen beide nicht zugleich auf die
   Grafikkarte, schläft das Textmodell dafür ein (`--sleep-idle-seconds`). Ab Werk aus.
+- **Chat-Extras je Profil:** Jedes Profil kann Websuche, Bilder und Agent abschalten, etwa eines, das nur Programme benutzen.
+  Dann schläft das Textmodell dafür auch nicht ein.
 - **Websuche im Chat:** Der Schalter links gibt dem Chat im Browser die Suche von Exa, ohne Konto und ohne Einrichtung. Ab Werk
   aus, denn die Suchanfragen verlassen den PC. llama-server startet dafür `LlamaControl.exe --websuche` als MCP-Server.
 - **Entladen bei Ruhe:** Kommt so lange keine Anfrage wie unter „Textmodell entladen nach“ eingestellt (Standard 30 Minuten), wird das
@@ -101,13 +115,15 @@ OpenCode ─► LiteLLM 127.0.0.1:4000 ─┬─► Cloud-Anbieter (aus litellm\
   Datei erkannt, nur mit allen Zusatzdateien; LoRA und Vorspann je Eintrag möglich).
 - **Hilfsmodelle** (`src/hilfsmodelle.rs`): Embedding und Reranker aus dem Modellordner, am GGUF-Kopf erkannt. Sie laufen
   immer auf der CPU (Ports 1241 und 1242) neben dem Sprachmodell und starten mit der ersten Anfrage an `/v1/embeddings` oder
-  `/v1/rerank` der Weiche. Nach der Zeit aus  und Denken liest die Steuerung aus dem Chat-Template der GGUF, Bilder aus `mmproj`.
+  `/v1/rerank` der Weiche. Nach der Zeit aus „Textmodell entladen nach“ ohne Anfrage geben sie ihren Speicher frei und laden
+  bei der nächsten wieder.
+- **Fähigkeiten:** Werkzeuge und Denken liest die Steuerung aus dem Chat-Template der GGUF, Bilder aus `mmproj`.
   Abweichungen in `modelle.json` mit `"werkzeuge": false` bzw. `"denken": false`.
 - **LiteLLM** (Unterordner `litellm\` mit eigener venv, nicht im Repo): Llama Control schreibt `litellm\config.yaml`
   beim Start, bei „Neu einlesen“ und alle 6 Stunden und startet LiteLLM nur neu, wenn sich etwas geändert hat
   (Log `logs\litellm.log`). Bedienung im Reiter **LiteLLM**, alles als Formular:
   - **Übersicht:** Status, Starten/Neu starten/Anhalten, Update (Versionen von PyPI, empfohlen ab 7 Tagen Alter,
-    danach Prüfung auf fremde `.pth`-Dateien), Zugang für andere Programme.
+    danach Prüfung auf fremde `.pth`-Dateien; startet die neue nicht, kommt die vorige zurück), Zugang für andere Programme.
   - **Modelle:** Tabellen für lokale Modelle, je Anbieter und Bildmodelle: an/aus, Name für Programme, Art
     (Chat/Embedding/Bild, sonst gemeldet oder am Namen erraten), Kontext (meldet der Anbieter, überschreibbar), Werkzeuge, Denken, Bilder.
   - **Anbieter:** Name, Adresse, Schlüssel-Variable, „Modelle automatisch holen“, Vorgaben.
@@ -163,9 +179,12 @@ läuft weiter; die neue Fassung gilt ab dem nächsten Start.
 Nur im Debug-Build (`target\debug\LlamaControl.exe`):
 
 - `--bilder <Ordner> [1240x820]` rendert alle Ansichten unsichtbar als Rohbilder.
-- `--einrichten llama|modelle|startmodell|litellm|comfy` führt die Schritte der Einrichtung aus.
+- `--einrichten llama|modelle|startmodell|litellm|comfy` führt die Schritte der Einrichtung aus; `llama-version <Build>`,
+  `litellm-version <Version>` und `selbstupdate <Modell> <Profil>` prüfen Update und Rückweg.
 - `LLAMA_CONTROL_DATEN=<Ordner>` nimmt einen anderen Datenordner, etwa einen leeren für den ersten Start.
 - `LLAMA_TEST_FASSUNG=b13304` installiert genau diese llama.cpp-Fassung statt der neuesten.
+- `LLAMA_TEST_GITHUB=http://127.0.0.1:8765` fragt Releases bei einem nachgebauten GitHub an, `LLAMA_TEST_VERSION=0.1.0` gibt
+  eine eigene Version vor und `LLAMA_TEST_VERSTECKT=1` startet nach einem Update ohne Fenster.
 - `LLAMA_ATTRAPPE=1` startet statt llama-server einen Ersatz (`src\attrappe.rs`); so laufen Laden, Wechseln und Entladen mit
   echten Prozessen.
 - `LLAMA_TEST_SPEICHER=22500,24576,21000,32700` gibt GPU und RAM vor (je frei und gesamt, MiB), damit Pläne vergleichbar sind.
@@ -189,6 +208,7 @@ miteinander: `Geteilt` ist der Zustand zum Lesen, `Steuerung` nimmt Befehle an.
 | `websuche` | MCP-Server für den Chat, reicht die Suche an Exa weiter |
 | `tray`, `fenster` | Symbol im Infobereich; Griff, mit dem andere Threads das Fenster zeigen oder wecken |
 | `llamacpp` | llama.cpp installieren und aktualisieren |
+| `selbstupdate` | neues Release von Llama Control laden, die exe tauschen, neu starten |
 | `litellm\` | `mod` Dienst und Schlüssel, `anbieter` Cloud-Modelle und Namen, `konfiguration` config.yaml, `installation` Python, Version, Update |
 | `comfy\` | `mod` Bildmodelle und Startoptionen, `dienst` Start und Ende, `familie` Bildmodelle erkennen, `rechnen` Bilder, `installation` Version, Update |
 | `nutzung` | Verbrauch je Tag und Modell |
@@ -201,8 +221,8 @@ Fähigkeiten, `plan` rechnet mit Profil und Messwerten den Speicherplan, `startb
 `messwerte.json`, `nutzung.json` und `logs\`.
 
 **Oberfläche (`ui\`, egui):** `mod` Stand des Fensters, `rahmen` Kopf und Fuß, `liste` Modelle links, `modell` ein Modell,
-`bibliothek` neue Modelle finden, `einrichtung` erster Start, `einstellungen` und `llamacpp` der Reiter „Einstellungen“, `dienste\` LiteLLM und ComfyUI (je Unterreiter eine
-Datei, `entwuerfe` hält Ungespeichertes), `dialoge` Rückfragen. Darunter `stil` (Farben, Schriften; die Kontraste prüft ein
+`bibliothek` neue Modelle finden, `einrichtung` erster Start, `einstellungen`, `selbst` und `llamacpp` der Reiter „Einstellungen“,
+`dienste\` LiteLLM und ComfyUI (je Unterreiter eine Datei, `entwuerfe` hält Ungespeichertes), `dialoge` Rückfragen. Darunter `stil` (Farben, Schriften; die Kontraste prüft ein
 Test), `elemente` (Bausteine), `hilfe` (Erklärungen) und `ordner` (Ordner auswählen).
 
 **Helfer:** `prozess` Dienste unsichtbar starten, an die Steuerung binden und protokollieren; `pakete` GitHub-Releases laden,
@@ -214,7 +234,8 @@ prüfen, entpacken; `vorgang` Arbeit im Hintergrund mit Fortschritt; `netz` HTTP
 `.github/workflows/build.yml` baut auf GitHub Actions (Windows, Rust stable):
 
 - **Jeder Push auf `main`** wird automatisch eine neue Version `vX.Y.N` mit GitHub-Release. `X.Y` kommt aus
-  `Cargo.toml`, `N` zählt von selbst hoch. Die Nummer wird auch in die exe geschrieben.
+  `Cargo.toml`, `N` zählt von selbst hoch. Die Nummer wird auch in die exe geschrieben; selbst gebaut kommt sie aus den
+  Git-Tags (`build.rs`), deshalb holt `bauen.cmd` sie vorher.
   Für einen größeren Sprung `version` in `Cargo.toml` hochsetzen (z. B. `0.2.0`), dann geht es bei `v0.2.0` weiter.
 - **Pull Requests** und **von Hand** (Actions → build → Run workflow): nur Paket als Artefakt am Lauf (90 Tage).
 - Ein von Hand gepushter Tag `vX.Y.Z` gibt ein Release mit genau dieser Nummer; sie muss zu `Cargo.toml` passen.

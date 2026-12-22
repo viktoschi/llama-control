@@ -124,6 +124,7 @@ pub mod symbol {
     pub const INFO: &str = "\u{E946}";
     pub const HILFE: &str = "\u{E897}";
     pub const CHAT: &str = "\u{E8BD}";
+    pub const ZURUECK: &str = "\u{E7A7}";
 }
 
 /// Schriften von Windows laden; fehlt eine, bleibt die eingebaute von egui

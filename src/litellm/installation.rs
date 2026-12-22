@@ -1,8 +1,9 @@
 //! LiteLLM installieren und aktualisieren: eigenes Python (uv), venv, Versionen von PyPI und die Pruefung danach.
 
-use super::{MANUELL_AUS, MASTER_KEY, env_pfad, log_pfad, neu_starten, ordner, pid, stoppen, umgebung};
+use super::{MANUELL_AUS, MASTER_KEY, abwarten, env_pfad, log_pfad, ordner, pid, sperre, starten_gesperrt, stoppen, umgebung};
 use crate::kern::{Art, Geteilt};
 use crate::pakete::{ist_neuer, zahlen};
+use crate::prozess::Anlauf;
 use crate::vorgang::{Ergebnis, Vorgang};
 use crate::{felder, konfig, netz, pakete, prozess, system, zeit};
 use serde_json::Value;
@@ -92,7 +93,8 @@ pub fn einrichten(v: &Vorgang, z: &Geteilt) -> Ergebnis {
         .current_dir(&ordner);
     prozess::ausfuehren(&mut uv, &log_pfad(), "Python einrichten").map_err(|e| format!("Python ließ sich nicht einrichten: {e}"))?;
 
-    let version = empfohlen(&versionen()?).ok_or("Keine empfohlene LiteLLM-Version gefunden.")?.nummer.clone();
+    let gescheitert = konfig::einstellungen_laden().litellm_gescheitert;
+    let version = empfohlen(&versionen()?, &gescheitert).ok_or("Keine empfohlene LiteLLM-Version gefunden.")?.nummer.clone();
     if !umgebung().contains_key(MASTER_KEY) {
         let alt = std::fs::read_to_string(env_pfad()).unwrap_or_default();
         konfig::text_speichern(&env_pfad(), &format!("{alt}{MASTER_KEY}=sk-{}\n", system::zufall_hex(24)))?;
@@ -138,13 +140,15 @@ pub struct Version {
 pub const MINDESTALTER_TAGE: i64 = 7;
 
 /// Hoechste Version, die alt genug ist. Nicht die juengste: Nachbesserungen alter Reihen erscheinen oft spaeter.
-pub fn empfohlen(liste: &[Version]) -> Option<&Version> {
-    liste.iter().filter(|v| v.alter_tage >= MINDESTALTER_TAGE).max_by_key(|v| zahlen(&v.nummer))
+/// `gescheitert` sind Versionen, die hier nicht gestartet sind.
+pub fn empfohlen<'a>(liste: &'a [Version], gescheitert: &[String]) -> Option<&'a Version> {
+    let taugt = |v: &&Version| v.alter_tage >= MINDESTALTER_TAGE && !gescheitert.contains(&v.nummer);
+    liste.iter().filter(taugt).max_by_key(|v| zahlen(&v.nummer))
 }
 
 /// Die empfohlene Version, wenn sie neuer ist als die installierte
-pub fn update_fuer<'a>(installiert: &str, liste: &'a [Version]) -> Option<&'a Version> {
-    empfohlen(liste).filter(|v| ist_neuer(&v.nummer, installiert))
+pub fn update_fuer<'a>(installiert: &str, liste: &'a [Version], gescheitert: &[String]) -> Option<&'a Version> {
+    empfohlen(liste, gescheitert).filter(|v| ist_neuer(&v.nummer, installiert))
 }
 
 /// Stabile Versionen von PyPI, neueste zuerst
@@ -174,30 +178,113 @@ fn nur_zahlen(version: &str) -> bool {
 
 // ---------------------------------------------------------------- Update und Pruefung danach
 
-/// Installiert genau diese Version (pip im venv), prueft danach auf fremde .pth-Dateien und startet neu.
+/// Installiert genau diese Version (pip im venv), prueft danach auf fremde .pth-Dateien und startet zur Probe.
+/// Startet die neue Version nicht, kommt der Stand von vorher zurueck.
 pub fn installieren(version: &str, z: &Geteilt) -> Ergebnis {
     if !nur_zahlen(version) {
         return Err("Ungültige Versionsnummer.".into());
     }
+    // solange pip arbeitet, startet niemand ein halb installiertes LiteLLM
+    let _sperre = sperre();
+    let vorher = version_installiert().filter(|v| nur_zahlen(v) && v != version);
     let war_an = pid().is_some();
+    let soll_laufen = war_an || !MANUELL_AUS.load(Ordering::Relaxed);
     stoppen();
+    let stand = vorher.as_ref().and_then(|_| stand_merken());
     z.log(format!("LiteLLM {version} wird installiert …"), Art::Info);
-    let paket = format!("litellm[proxy]=={version}");
-    let mut pip = python(&["-m", "pip", "install", "--disable-pip-version-check", "--no-input", &paket]);
-    prozess::ausfuehren(&mut pip, &log_pfad(), &format!("pip install {paket}")).map_err(|e| format!("pip ist gescheitert: {e}"))?;
-    let fremd = verdaechtige_pth();
-    if !fremd.is_empty() {
-        MANUELL_AUS.store(true, Ordering::Relaxed);
-        let m = format!("Unbekannte .pth-Datei(en) im venv: {} – LiteLLM bleibt aus. Bitte prüfen!", fremd.join(", "));
-        z.log(&m, Art::Fehler);
-        return Err(m);
+    if let Err(f) = pip(&[&format!("litellm[proxy]=={version}")]) {
+        // das vorhandene LiteLLM ist dann meist unversehrt
+        if war_an {
+            probelauf(z, true);
+        }
+        return Err(f);
     }
+    pth_pruefen(z)?;
     let neu = version_installiert().unwrap_or_default();
-    if war_an || !MANUELL_AUS.load(Ordering::Relaxed) {
-        neu_starten(z);
+    let anlauf = probelauf(z, soll_laufen);
+    if matches!(anlauf, Some(Anlauf::Beendet(_))) {
+        return zurueck(z, &neu, vorher, stand, soll_laufen);
+    }
+    if matches!(anlauf, Some(Anlauf::Bereit)) {
+        gescheitert_merken(&neu, false);
     }
     z.log(format!("LiteLLM {neu} installiert"), Art::Ok);
-    Ok(format!("LiteLLM {neu} installiert, keine fremden .pth-Dateien."))
+    Ok(match anlauf {
+        Some(Anlauf::Zeitablauf) => format!("LiteLLM {neu} ist installiert, antwortet aber noch nicht."),
+        None => format!("LiteLLM {neu} ist installiert, aber nicht gestartet (siehe Protokoll)."),
+        _ => format!("LiteLLM {neu} installiert, keine fremden .pth-Dateien."),
+    })
+}
+
+/// pip im venv; die Ausgabe kommt ins LiteLLM-Protokoll
+fn pip(was: &[&str]) -> Result<(), String> {
+    let mut argumente = vec!["-m", "pip", "install", "--disable-pip-version-check", "--no-input"];
+    argumente.extend_from_slice(was);
+    let titel = format!("pip install {}", was.join(" "));
+    prozess::ausfuehren(&mut python(&argumente), &log_pfad(), &titel).map_err(|e| format!("pip ist gescheitert: {e}"))
+}
+
+/// Alle Pakete mit ihren Versionen, um nach einem misslungenen Update genau dorthin zurueckzukehren
+fn stand_merken() -> Option<PathBuf> {
+    let aus = python(&["-m", "pip", "freeze", "--disable-pip-version-check"]).output().ok()?;
+    let pfad = ordner().join("vor_update.txt");
+    (aus.status.success() && konfig::text_speichern(&pfad, &String::from_utf8_lossy(&aus.stdout)).is_ok()).then_some(pfad)
+}
+
+/// Die verseuchten Versionen legten eine .pth-Datei ab: dann bleibt LiteLLM aus
+fn pth_pruefen(z: &Geteilt) -> Result<(), String> {
+    let fremd = verdaechtige_pth();
+    if fremd.is_empty() {
+        return Ok(());
+    }
+    MANUELL_AUS.store(true, Ordering::Relaxed);
+    let m = format!("Unbekannte .pth-Datei(en) im venv: {} – LiteLLM bleibt aus. Bitte prüfen!", fremd.join(", "));
+    z.log(&m, Art::Fehler);
+    Err(m)
+}
+
+/// Startet LiteLLM und wartet, ob es laeuft. `bleibt`: sonst danach wieder anhalten.
+fn probelauf(z: &Geteilt, bleibt: bool) -> Option<Anlauf> {
+    MANUELL_AUS.store(false, Ordering::Relaxed);
+    let anlauf = starten_gesperrt(z, true).map(|s| abwarten(z, &s));
+    if !bleibt {
+        stoppen();
+        MANUELL_AUS.store(true, Ordering::Relaxed);
+    }
+    anlauf
+}
+
+/// Die neue Version startet nicht: den Stand von vorher wieder herstellen
+fn zurueck(z: &Geteilt, neu: &str, vorher: Option<String>, stand: Option<PathBuf>, soll_laufen: bool) -> Ergebnis {
+    let grund = "Grund siehe Reiter LiteLLM, „Protokoll“.";
+    let Some(alt) = vorher else { return Err(format!("LiteLLM {neu} startet nicht. {grund}")) };
+    z.log(format!("LiteLLM {neu} startet nicht, zurück auf {alt} …"), Art::Warn);
+    let paket = format!("litellm[proxy]=={alt}");
+    let zurueckgeholt = match stand {
+        Some(datei) => pip(&["-r", &datei.to_string_lossy()]),
+        None => pip(&[&paket]),
+    };
+    zurueckgeholt.map_err(|f| format!("LiteLLM {neu} startet nicht, und {alt} ließ sich nicht zurückholen: {f}"))?;
+    pth_pruefen(z)?;
+    if matches!(probelauf(z, soll_laufen), Some(Anlauf::Beendet(_))) {
+        return Err(format!("LiteLLM {neu} startet nicht, und {alt} jetzt auch nicht. {grund}"));
+    }
+    // die alte laeuft, also lag es an der neuen
+    gescheitert_merken(neu, true);
+    Err(format!("LiteLLM {neu} startet nicht, deshalb ist wieder {alt} da. {grund}"))
+}
+
+/// Merkt sich Versionen, die hier nicht starten, damit sie nicht wieder empfohlen werden
+fn gescheitert_merken(version: &str, fehlstart: bool) {
+    if !fehlstart && !konfig::einstellungen_laden().litellm_gescheitert.iter().any(|v| v == version) {
+        return;
+    }
+    konfig::einstellungen_aendern(|e| {
+        e.litellm_gescheitert.retain(|v| v != version);
+        if fehlstart {
+            e.litellm_gescheitert.push(version.into());
+        }
+    });
 }
 
 /// .pth-Dateien im venv, die dort nicht hingehoeren. Die verseuchten LiteLLM-Versionen vom Maerz 2026 legten eine
@@ -227,9 +314,13 @@ mod tests {
     fn empfohlene_version() {
         let v = |nummer: &str, alter_tage| Version { nummer: nummer.into(), datum: String::new(), alter_tage };
         let liste = [v("1.120.0", 2), v("1.99.9", 8), v("1.112.3", 9), v("1.112.1", 30)];
-        assert_eq!(empfohlen(&liste).unwrap().nummer, "1.112.3");
-        assert_eq!(update_fuer("1.112.1", &liste).unwrap().nummer, "1.112.3");
-        assert!(update_fuer("1.112.3", &liste).is_none());
+        assert_eq!(empfohlen(&liste, &[]).unwrap().nummer, "1.112.3");
+        assert_eq!(update_fuer("1.112.1", &liste, &[]).unwrap().nummer, "1.112.3");
+        assert!(update_fuer("1.112.3", &liste, &[]).is_none());
+        // was hier nicht gestartet ist, wird nicht wieder angeboten
+        let gescheitert = ["1.112.3".to_string()];
+        assert_eq!(empfohlen(&liste, &gescheitert).unwrap().nummer, "1.112.1");
+        assert!(update_fuer("1.112.1", &liste, &gescheitert).is_none());
     }
 
     #[test]

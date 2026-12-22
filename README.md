@@ -28,8 +28,10 @@ endpoint for all your models.** Written in Rust (egui). No browser UI.
 - **Optional images in the chat.** Ask your text model for a picture; ComfyUI paints it and it shows up in the chat.
 - **Optional web search in the chat.** One switch adds Exa search to the browser chat, no account or setup needed. Off by default,
   because search queries leave your PC.
+- **Chat extras per profile.** A profile can turn web search, images and agent mode off, for example one that only programs use.
+  It then never has to sleep to make room for a picture.
 - **Generates images** through ComfyUI. The language model is unloaded first and ComfyUI is started when needed.
-- **Installs and updates llama.cpp, LiteLLM and ComfyUI** with one click.
+- **Installs and updates llama.cpp, LiteLLM, ComfyUI and itself** with one click, with a way back if a new version does not start.
 - **Can be controlled by AI agents** through a built-in MCP server.
 
 ![Usage per day and model](docs/usage.png)
@@ -67,9 +69,15 @@ Closing the window keeps the app running in the notification area. Right-click t
 
 ### Updates
 
-The app looks for new versions of llama.cpp, LiteLLM and ComfyUI at startup and once a day. It installs only when you click.
-LiteLLM versions are recommended after 7 days on PyPI. After each LiteLLM update the venv is checked for unknown `.pth` files,
-the way the compromised releases of March 2026 spread. If one is found, LiteLLM stays off.
+The app looks for new versions of llama.cpp, LiteLLM, ComfyUI and itself at startup and once a day. It installs only when you click.
+
+- **Llama Control** downloads its new release, checks the SHA-256 checksum, replaces its exe and restarts. A running model (with
+  its profile), LiteLLM and ComfyUI are started again.
+- **llama.cpp:** the previous build is kept. If the new one does not start, it comes back on its own, and **Zurück zu b…** ("back
+  to b…") switches to it at any time. Older downloads are removed.
+- **LiteLLM** versions are recommended after 7 days on PyPI. If a new version does not start, the previous one is restored with
+  all its packages, and the failed one is not recommended again. After each update the venv is checked for unknown `.pth` files,
+  the way the compromised releases of March 2026 spread. If one is found, LiteLLM stays off.
 
 ## Endpoints
 
