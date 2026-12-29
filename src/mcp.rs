@@ -81,14 +81,14 @@ fn werkzeuge() -> Value {
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "modelle", "description": "Alle eingetragenen Modelle mit id, Name, Datei, Standard-Kontext und ob geladen.",
          "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "modell_analyse", "description": "Liest den GGUF-Kopf: Architektur, Quantisierung, Gewichte, Experten (MoE), Engram-Tabelle (per_layer_token_embd) und alle vorhandenen Engram-Fassungen, MTP, Kontext, KV je Token, Sliding Window.",
+        {"name": "modell_analyse", "description": "Liest den GGUF-Kopf: Architektur, Quantisierung, Gewichte, Experten (MoE), Engram-Tabelle (per_layer_token_embd) und alle vorhandenen Engram-Fassungen, MTP, DFlash-Datei daneben, Kontext, KV je Token, Sliding Window.",
          "inputSchema": {"type": "object", "properties": {"modell": modell}, "required": ["modell"]}},
         {"name": "speicherplan", "description": "Speicherplan (GPU/RAM/SSD, Ampel gruen/gelb/rot, Hinweise) und der fertige llama-server-Befehl für ein Modell und Profil. Mit `aenderungen` lassen sich Profilwerte probehalber überschreiben, ohne zu speichern (z. B. {\"kontext\":131072,\"modus\":\"gpu\",\"engram\":\"eingebaut\"}).",
          "inputSchema": {"type": "object", "properties": {"modell": modell, "profil": profil,
             "aenderungen": {"type": "object", "description": "Profilfelder wie in profil_lesen"}}, "required": ["modell"]}},
         {"name": "profile", "description": "Namen der gespeicherten Profile eines Modells.",
          "inputSchema": {"type": "object", "properties": {"modell": modell}, "required": ["modell"]}},
-        {"name": "profil_lesen", "description": "Alle Werte eines Profils. Felder: kontext, kv (q8_0|f16|q4_0), denken, ohne_bild, modus (auto|gpu|cache|cpu), mtp (auto|an|aus), mtp_n, port, parameter{ngl,threads,threads_batch,batch,ubatch,flash,temp,top_p,top_k,min_p,repeat_penalty,presence_penalty,frequency_penalty,seed,n_predict}, ohne_denken{temp,top_p,top_k,min_p,presence_penalty}, engram (auto|eingebaut|Dateipfad), engram_ablage (ssd|ram), cache_mib (0=auto), cpu_share, cache_ram_mib, bild_ort (auto|gpu|cpu), extra.",
+        {"name": "profil_lesen", "description": "Alle Werte eines Profils. Felder: kontext, kv (q8_0|f16|q4_0), denken, ohne_bild, modus (auto|gpu|cache|cpu), mtp (Vorhersage: auto|an = MTP|dflash = DFlash-Datei neben dem Modell|aus), mtp_n und dflash_n (Tiefe), port, parameter{ngl,threads,threads_batch,batch,ubatch,flash,temp,top_p,top_k,min_p,repeat_penalty,presence_penalty,frequency_penalty,seed,n_predict}, ohne_denken{temp,top_p,top_k,min_p,presence_penalty}, engram (auto|eingebaut|Dateipfad), engram_ablage (ssd|ram), cache_mib (0=auto), cpu_share, cache_ram_mib, bild_ort (auto|gpu|cpu), extra.",
          "inputSchema": {"type": "object", "properties": {"modell": modell, "profil": profil}, "required": ["modell"]}},
         {"name": "profil_speichern", "description": "Speichert ein Profil. `werte` wird in das bestehende Profil (oder `basis`) eingemischt; nicht genannte Felder bleiben. Neuer Name legt ein neues Profil an.",
          "inputSchema": {"type": "object", "properties": {"modell": modell,
@@ -222,6 +222,10 @@ fn einmischen(basis: &mut Value, aenderung: &Value) {
 
 fn analyse_json(m: &Modell, a: &Analyse) -> Value {
     let eingebaut = (a.ple_mib > 0.0).then(|| json!({"typ": a.ple_typ, "gib": gib(a.ple_mib)}));
+    let dflash = a
+        .dflash
+        .as_ref()
+        .map(|z| json!({"name": z.name, "datei": z.pfad, "gib": gib(z.mib), "tiefe_hoechstens": z.hoechstens, "veraltet": z.veraltet}));
     let fassungen: Vec<Value> =
         a.engramme.iter().map(|f| json!({"schluessel": f.schluessel, "typ": f.typ, "gib": gib(f.mib), "kld_unsloth": f.kld()})).collect();
     json!({
@@ -230,7 +234,7 @@ fn analyse_json(m: &Modell, a: &Analyse) -> Value {
         "gewichte_gib": gib(a.gewichte_mib()), "dicht_gib": gib(a.dicht_mib),
         "experten_gib": gib(a.experten_mib), "moe": a.ist_moe(),
         "engram_eingebaut": eingebaut, "engram_fassungen": fassungen,
-        "mtp": a.hat_mtp, "kontext_max": a.kontext_max,
+        "mtp": a.hat_mtp, "dflash": dflash, "kontext_max": a.kontext_max,
         "attention_schichten": a.attn_schichten, "schichten": a.schichten,
         "kv_kib_je_token_q8_geschaetzt": a.kv_kib_q8,
         "sliding_window": a.fenster, "kv_fenster_kib_q8": a.kv_swa_kib_q8,
@@ -247,7 +251,7 @@ fn plan_json(m: &Modell, a: &Analyse, p: &Profil, plan: &Plan) -> Value {
         "gpu_bedarf_gib": gib(plan.gpu_bedarf()), "gpu_frei_gib": gib(plan.speicher.gpu_frei),
         "ram_bedarf_gib": gib(plan.ram_bedarf()), "ram_frei_gib": gib(plan.speicher.ram_frei),
         "gpu": teile(&plan.gpu), "ram": teile(&plan.ram), "ssd": teile(&plan.ssd),
-        "experten_cache_mib": plan.cache_mib, "mtp": plan.mtp_an,
+        "experten_cache_mib": plan.cache_mib, "vorhersage": plan.vorhersage,
         "bildteil": if !plan.bild_an { "aus" } else if plan.bild_gpu { "gpu" } else { "cpu" },
         "engram": plan.engram.as_ref().map(|f| json!({"typ": f.typ, "datei": f.pfad, "gib": gib(f.mib)})),
         "kontext_ganz_auf_gpu_bis": plan.kontext_gpu, "kv_kib_je_token": plan.kv_kib, "kv_quelle": plan.kv_quelle,

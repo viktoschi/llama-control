@@ -4,7 +4,7 @@
 
 use super::{App, MIN_BREITE};
 use crate::comfy::{self, BildEinstellungen};
-use crate::gguf::tests::{beispiel, embedding};
+use crate::gguf::tests::{beispiel, dflash, embedding};
 use crate::huggingface::tests::nachgebaut;
 use crate::kern::{Befehl, Geteilt, Steuerung};
 use crate::konfig;
@@ -43,6 +43,7 @@ fn im_eigenen_prozess() {
     modelle_hinzufuegen(&mut p, &ordner);
     download_unterbrechen(&mut p, &ordner);
     profile(&mut p, &ordner);
+    vorhersage(&mut p, &ordner);
     vergleichen(&mut p);
     verschobene_dateien(&mut p, &ordner);
     hilfsmodelle(&mut p, &ordner);
@@ -201,6 +202,30 @@ fn profile(p: &mut Probe, ordner: &Path) {
     assert!(!p.sichtbar("Anlegen"));
 }
 
+/// Eine DFlash2-Datei neben dem Modell faellt von selbst auf und steht dann zur Wahl
+fn vorhersage(p: &mut Probe, ordner: &Path) {
+    const ZEILE: &str = "Schneller decodieren";
+    let datei = ordner.join("modelle").join("dflash2.gguf");
+    p.klick("alpha");
+    assert!(p.sichtbar("Genauigkeit KV-Cache") && !p.sichtbar(ZEILE));
+    std::fs::write(&datei, dflash(4096, 300, 1)).unwrap();
+    p.dateien_pruefen();
+    p.warten_auf(ZEILE);
+    assert!(!p.sichtbar("MTP") && p.sichtbar("Tiefe"));
+    p.klick_neben(ZEILE, "Aus");
+    assert_eq!((p.app.profil.mtp.as_str(), p.sichtbar("Tiefe")), ("aus", false));
+    p.klick_neben(ZEILE, "DFlash2");
+    assert_eq!((p.app.profil.mtp.as_str(), p.sichtbar("Tiefe")), ("dflash", true));
+
+    // ohne die Datei gilt „Auto“, und der Speicherplan sagt es
+    std::fs::remove_file(datei).unwrap();
+    p.dateien_pruefen();
+    let fehlt = "Im Ordner des Modells liegt keine passende DFlash2-Datei";
+    p.warten_bis(fehlt, |p| p.mit_text(fehlt));
+    p.klick_neben(ZEILE, "Auto");
+    assert!(!p.mit_text(fehlt) && !p.sichtbar(ZEILE) && !p.sichtbar("geändert"));
+}
+
 /// Zwei Profile messen lassen; den Kern gibt es hier nicht, also bekommt er nur die Befehle
 fn vergleichen(p: &mut Probe) {
     p.klick("alpha");
@@ -237,20 +262,16 @@ fn vergleichen(p: &mut Probe) {
 /// Verschobene Dateien zieht die Liste nach, geloeschte lassen sich herausnehmen
 fn verschobene_dateien(p: &mut Probe, ordner: &Path) {
     let modelle = ordner.join("modelle");
-    let neu_pruefen = |p: &mut Probe| {
-        p.app.fehlend_zeit = None;
-        p.ruhe();
-    };
     let vorher = konfig::modelle_laden();
     std::fs::create_dir(modelle.join("neuer Ordner")).unwrap();
     std::fs::rename(modelle.join("beta.gguf"), modelle.join("neuer Ordner").join("beta.gguf")).unwrap();
-    neu_pruefen(p);
+    p.dateien_pruefen();
     let datei = |id: &str| konfig::modell_finden(id).unwrap().datei;
     assert!(datei("beta").ends_with(r"neuer Ordner\beta.gguf") && !p.mit_text("Datei fehlt"), "{}", datei("beta"));
 
     let gamma = std::fs::read(modelle.join("gamma.gguf")).unwrap();
     std::fs::remove_file(modelle.join("gamma.gguf")).unwrap();
-    neu_pruefen(p);
+    p.dateien_pruefen();
     assert!(p.mit_text("Datei fehlt"));
     p.klick("gamma");
     assert!(p.mit_text("Die Datei ist nicht mehr da"));
@@ -528,6 +549,12 @@ impl Probe {
         self.ruhe();
     }
 
+    /// Das geschieht sonst alle paar Sekunden
+    fn dateien_pruefen(&mut self) {
+        self.app.fehlend_zeit = None;
+        self.ruhe();
+    }
+
     fn befehl(&self) -> Option<Befehl> {
         (self.befehle)()
     }
@@ -585,6 +612,16 @@ impl Probe {
             let da: Vec<_> = self.knoten.iter().filter_map(|k| k.label().or(k.value())).collect();
             panic!("„{name}“ ist nicht zu sehen, sondern: {da:?}");
         };
+        self.klick_auf(pos);
+    }
+
+    /// Klickt von mehreren das Element auf der Hoehe dieser Beschriftung
+    fn klick_neben(&mut self, beschriftung: &str, name: &str) {
+        let hoehe = |k: &Node| k.bounds().map(|b| b.y0 + b.y1);
+        let ziel = self.finden(beschriftung).into_iter().find_map(hoehe).unwrap_or_else(|| panic!("„{beschriftung}“ ist nicht zu sehen"));
+        let abstand = |k: &&Node| hoehe(k).map_or(f64::MAX, |h| (h - ziel).abs());
+        let naechstes = self.finden(name).into_iter().min_by(|a, b| abstand(a).total_cmp(&abstand(b)));
+        let pos = unterstes(naechstes.into_iter()).unwrap_or_else(|| panic!("„{name}“ ist nicht zu sehen"));
         self.klick_auf(pos);
     }
 

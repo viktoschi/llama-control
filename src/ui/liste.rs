@@ -87,6 +87,16 @@ fn merkmale(a: &Analyse) -> Vec<(String, String)> {
         "Multi-Token Prediction: Das Modell rät mehrere Wörter auf einmal und prüft sie dann. \
          Die Antwort kommt dadurch schneller, der Inhalt bleibt gleich gut.",
     );
+    if let Some(z) = &a.dflash {
+        let text = if z.veraltet {
+            "Neben dem Modell liegt eine kleine Datei, die ihm mehrere Wörter auf einmal vorschlägt. Sie ist eine ältere Fassung \
+             und rät oft falsch, deshalb wird sie nicht von selbst benutzt."
+        } else {
+            "Neben dem Modell liegt eine kleine Datei, die ihm mehrere Wörter auf einmal vorschlägt. \
+             Die Antwort kommt dadurch schneller, der Inhalt bleibt gleich gut."
+        };
+        wenn(true, z.name, text);
+    }
     wenn(
         a.mmproj_mib > 0.0,
         "Bild",

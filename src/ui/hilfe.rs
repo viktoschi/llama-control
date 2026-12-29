@@ -66,8 +66,8 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
         "0,90.",
     ),
     (
-        "Schneller decodieren (MTP)",
-        "Das Modell rät mehrere Wörter im Voraus und prüft sie dann in einem Schritt. Das macht Antworten schneller, ohne sie zu verändern, und braucht etwas mehr Speicher.",
+        "Schneller decodieren",
+        "Mehrere Wörter werden im Voraus geraten und dann in einem Schritt geprüft. Das macht Antworten schneller, ohne sie zu verändern, und braucht etwas mehr Speicher. Mit MTP rät das Modell selbst. DFlash2 ist eine kleine eigene Datei, die du in den Ordner des Modells legst. Sie hilft vor allem bei Programmcode, bei Daten und beim Korrigieren von Texten.",
         "Auto.",
     ),
     (

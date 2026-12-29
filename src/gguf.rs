@@ -13,6 +13,8 @@ pub enum Wert {
     Text(String),
     Bool(bool),
     Liste(Vec<Wert>),
+    /// lange Liste (Tokenizer), nur ueberlesen; ihre Laenge
+    Lang(u64),
 }
 
 impl Wert {
@@ -57,6 +59,11 @@ impl Tensor {
     /// Gehoert zu den Experten eines MoE-Modells
     pub fn ist_experte(&self) -> bool {
         self.name.contains("_exps")
+    }
+
+    /// Nummer der Schicht, z. B. 3 bei „blk.3.attn_k.weight“
+    pub fn schicht(&self) -> Option<u32> {
+        self.name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
     }
 }
 
@@ -113,13 +120,15 @@ impl Gguf {
         self.tensoren.extend(teil.tensoren);
     }
 
-    /// Bildmodelle (Flux …), Text-Encoder, Embeddings und Reranker gibt es auch als GGUF; als Chat-Modell starten sie nicht
+    /// Bildmodelle (Flux …), Text-Encoder, Embeddings, Reranker und Zusatzmodelle, die nur Woerter vorhersagen (DFlash,
+    /// Eagle), gibt es auch als GGUF; als Chat-Modell starten sie nicht
     pub fn ist_sprachmodell(&self) -> bool {
         let arch = self.architektur();
         self.meta.contains_key("tokenizer.ggml.model")
             && self.arch_wert("pooling_type").is_none()
             && !arch.contains("bert")
             && !arch.starts_with("t5")
+            && !matches!(arch, "dflash" | "eagle3" | "gemma4-assistant")
     }
 
     pub fn architektur(&self) -> &str {
@@ -133,6 +142,15 @@ impl Gguf {
 
     pub fn arch_zahl(&self, name: &str) -> Option<f64> {
         self.arch_wert(name).and_then(Wert::zahl)
+    }
+
+    /// Groesse des Vokabulars
+    pub fn token_anzahl(&self) -> u64 {
+        match self.meta.get("tokenizer.ggml.tokens") {
+            Some(Wert::Liste(l)) => l.len() as u64,
+            Some(Wert::Lang(n)) => *n,
+            _ => 0,
+        }
     }
 }
 
@@ -164,13 +182,19 @@ fn lies_u64(r: &mut impl Read) -> IoErgebnis<u64> {
 }
 
 fn lies_text(r: &mut impl Read) -> IoErgebnis<String> {
+    let mut b = Vec::new();
+    lies_bytes(r, &mut b)?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Ein Text als Bytes, die an die Stelle des bisherigen Inhalts treten
+fn lies_bytes(r: &mut impl Read, b: &mut Vec<u8>) -> IoErgebnis<()> {
     let n = lies_u64(r)? as usize;
     if n > 64 * 1024 * 1024 {
         return Err(Error::other("Text zu lang"));
     }
-    let mut b = vec![0u8; n];
-    r.read_exact(&mut b)?;
-    Ok(String::from_utf8_lossy(&b).into_owned())
+    b.resize(n, 0);
+    r.read_exact(b)
 }
 
 fn lies_wert(r: &mut impl Read, typ: u32) -> IoErgebnis<Wert> {
@@ -190,15 +214,14 @@ fn lies_wert(r: &mut impl Read, typ: u32) -> IoErgebnis<Wert> {
                 return Err(Error::other("Liste in einer Liste"));
             }
             let n = lies_u64(r)?;
-            let mut liste = Vec::new();
-            for _ in 0..n {
-                let w = lies_wert(r, inhalt)?;
-                // grosse Listen (Tokenizer) nur ueberlesen
-                if n <= 4096 {
-                    liste.push(w);
+            if n > 4096 {
+                let mut b = Vec::new();
+                for _ in 0..n {
+                    if inhalt == 8 { lies_bytes(r, &mut b)? } else { lies_wert(r, inhalt).map(drop)? }
                 }
+                return Ok(Wert::Lang(n));
             }
-            Wert::Liste(liste)
+            Wert::Liste((0..n).map(|_| lies_wert(r, inhalt)).collect::<IoErgebnis<_>>()?)
         }
         10 => Wert::Zahl(u64::from_le_bytes(lies(r)?) as f64),
         11 => Wert::Zahl(i64::from_le_bytes(lies(r)?) as f64),
@@ -303,29 +326,40 @@ pub mod tests {
 
     /// Eine winzige GGUF-Datei eines Sprachmodells mit Experten und Engram-Tabelle
     pub fn beispiel() -> Vec<u8> {
-        datei(false)
+        datei("abc", &[("embedding_length", &[4096])], 300)
     }
 
     /// Dieselbe Datei als Embedding-Modell
     pub fn embedding() -> Vec<u8> {
-        datei(true)
+        datei("abc", &[("pooling_type", &[2])], 300)
     }
 
-    fn datei(embedding: bool) -> Vec<u8> {
+    /// Zusatzmodell fuer ein Modell mit dieser Breite und so vielen Token, das zuletzt bei dieser Schicht mitliest
+    pub fn dflash(breite: u32, token: u64, schicht: u32) -> Vec<u8> {
+        let werte: [(&str, &[u32]); 4] =
+            [("embedding_length", &[breite]), ("target_layers", &[0, schicht]), ("selector_rank", &[256]), ("block_size", &[8])];
+        datei("dflash", &werte, token)
+    }
+
+    /// Mehrere Zahlen werden zu einer Liste
+    fn datei(arch: &str, zahlen: &[(&str, &[u32])], token: u64) -> Vec<u8> {
         let text = |t: &str| [&(t.len() as u64).to_le_bytes()[..], t.as_bytes()].concat();
         let wert = |name: &str, typ: u32, bytes: &[u8]| [&text(name), &typ.to_le_bytes()[..], bytes].concat();
         let liste = |typ: u32, n: u64, bytes: &[u8]| [&typ.to_le_bytes()[..], &n.to_le_bytes(), bytes].concat();
+        let eigen = |name: &str| format!("{arch}.{name}");
         let mut werte = vec![
-            wert("general.architecture", 8, &text("abc")),
+            wert("general.architecture", 8, &text(arch)),
             wert("tokenizer.ggml.model", 8, &text("gpt2")),
-            wert("abc.context_length", 4, &262_144u32.to_le_bytes()),
-            wert("abc.block_count", 4, &2u32.to_le_bytes()),
-            wert("abc.muster", 9, &liste(7, 2, &[1, 0])),
-            wert("abc.lang", 9, &liste(0, 5000, &[7; 5000])),
+            wert(&eigen("context_length"), 4, &262_144u32.to_le_bytes()),
+            wert(&eigen("block_count"), 4, &2u32.to_le_bytes()),
+            wert(&eigen("muster"), 9, &liste(7, 2, &[1, 0])),
+            wert(&eigen("lang"), 9, &liste(0, 5000, &[7; 5000])),
         ];
-        if embedding {
-            werte.push(wert("abc.pooling_type", 4, &2u32.to_le_bytes()));
-        }
+        werte.push(wert("tokenizer.ggml.tokens", 9, &liste(0, token, &vec![7; token as usize])));
+        werte.extend(zahlen.iter().map(|(name, z)| {
+            let bytes: Vec<u8> = z.iter().flat_map(|z| z.to_le_bytes()).collect();
+            if z.len() == 1 { wert(&eigen(name), 4, &bytes) } else { wert(&eigen(name), 9, &liste(4, z.len() as u64, &bytes)) }
+        }));
         // der zweite Tensor liegt vor dem ersten: (Name, Anzahl und Laenge der Abmessungen, Typ, Beginn)
         let tensor = |name: &str, beginn: u64| {
             [&text(name), &1u32.to_le_bytes()[..], &9u64.to_le_bytes(), &8u32.to_le_bytes(), &beginn.to_le_bytes()].concat()
@@ -345,7 +379,7 @@ pub mod tests {
         assert_eq!((g.architektur(), g.arch_zahl("context_length")), ("abc", Some(262_144.0)));
         let Some(Wert::Liste(muster)) = g.arch_wert("muster") else { panic!("Liste fehlt") };
         assert_eq!(muster.iter().map(Wert::ja).collect::<Vec<_>>(), [true, false]);
-        assert!(matches!(g.arch_wert("lang"), Some(Wert::Liste(l)) if l.is_empty()), "lange Listen nur ueberlesen");
+        assert!(matches!(g.arch_wert("lang"), Some(Wert::Lang(5000))), "lange Listen nur ueberlesen");
         let groessen: Vec<_> = g.tensoren.iter().map(|t| (t.bytes, t.ist_engram(), t.ist_experte())).collect();
         assert_eq!(groessen, [(64, true, false), (100, false, true)]);
 
@@ -355,6 +389,8 @@ pub mod tests {
         assert_eq!(kopf.tensoren.iter().map(|t| t.bytes).collect::<Vec<_>>(), [64, 100]);
         assert!(kopf.ist_sprachmodell());
         assert!(!Gguf::aus_strom(&embedding()[..], 9_999).unwrap().ist_sprachmodell());
+        assert!(!Gguf::aus_strom(&dflash(4096, 300, 1)[..], 9_999).unwrap().ist_sprachmodell(), "sagt nur Woerter vorher");
+        assert_eq!((kopf.token_anzahl(), Gguf::aus_strom(&dflash(4096, 5000, 1)[..], 99_999).unwrap().token_anzahl()), (300, 5000));
         assert!(Gguf::aus_strom(&ganz[..200], ganz.len() as u64).is_err(), "zu kurz");
         let riesig = [&ganz[..8], &u64::MAX.to_le_bytes()[..], &ganz[16..]].concat();
         assert!(Gguf::aus_strom(&riesig[..], ganz.len() as u64).unwrap_err().contains("beschädigt"));

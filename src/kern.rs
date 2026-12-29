@@ -7,12 +7,12 @@
 use crate::analyse::Analyse;
 use crate::fenster::Fenster;
 use crate::konfig::{self, Modell, Profil};
-use crate::plan::{self, Ampel, Messung};
+use crate::plan::{self, Ampel, Messung, Vorhersage};
 pub use crate::protokoll::Art;
 use crate::protokoll::{self, Zeile};
 use crate::speicher::{self, Speicher, gb};
 use crate::vorgang::Ergebnis;
-use crate::{felder, llamacpp, netz, prozess, startbefehl, system, threads, weiche, zeit};
+use crate::{felder, llamacpp, netz, prozess, startbefehl, system, threads, weiche};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -195,6 +195,9 @@ struct Kern {
     /// Modell-id und Profil, mit denen er laeuft
     aktiv: Option<(String, Profil)>,
     zuletzt: Option<(String, Profil)>,
+    vorhersage: Vorhersage,
+    /// Bildteil auf der GPU, wie geplant (MiB)
+    bild_mib: f64,
     /// Speicherwerte dieses Starts sind schon gemerkt
     gemessen: bool,
     /// letzte Anfrage und der Tokenzaehler dabei
@@ -227,6 +230,8 @@ pub fn starten(fenster: Fenster) -> (Geteilt, Steuerung) {
         gestartet: None,
         aktiv: None,
         zuletzt: None,
+        vorhersage: Vorhersage::Aus,
+        bild_mib: 0.0,
         gemessen: true,
         benutzt: Instant::now(),
         zaehler: 0.0,
@@ -312,7 +317,19 @@ impl Kern {
         let ordner = konfig::llama_ordner();
         let server = llamacpp::server_finden().ok_or_else(|| format!("llama-server.exe nicht gefunden unter {}.", ordner.display()))?;
         // jedes Mal frisch lesen (unter 0,1 s), damit geaenderte Dateien sofort gelten
-        let analyse = Analyse::lesen(&modell).map_err(|e| format!("Modell nicht lesbar: {e}"))?;
+        let mut analyse = Analyse::lesen(&modell).map_err(|e| format!("Modell nicht lesbar: {e}"))?;
+        if let (Vorhersage::Dflash, fest) = Vorhersage::gewuenscht(&analyse, &profil)
+            && llamacpp::kennt_dflash2() == Some(false)
+        {
+            if fest {
+                let name = Vorhersage::Dflash.name(&analyse);
+                return Err(format!(
+                    "Für {name} ist dein llama.cpp zu alt. Aktualisiere es oder wähle unter „Schneller decodieren“ etwas anderes."
+                ));
+            }
+            // „Auto“ nimmt dann MTP
+            analyse.dflash = None;
+        }
         if profil.modus != "cpu" {
             weiche::comfy_raeumen(&self.z);
         }
@@ -347,6 +364,7 @@ impl Kern {
         self.kind = Some(kind);
         self.gestartet = Some(Instant::now());
         self.gemessen = false;
+        (self.vorhersage, self.bild_mib) = (plan.vorhersage, plan.bild_gpu_mib());
         self.aktiv = Some((modell.id.clone(), profil.clone()));
         if !probe {
             konfig::einstellungen_aendern(|e| {
@@ -563,19 +581,9 @@ impl Kern {
         let Some((id, profil)) = &self.aktiv else { return };
         let protokoll = std::fs::read_to_string(log_pfad()).unwrap_or_default();
         if let Some(p) = plan::protokoll_auswerten(&protokoll) {
-            let messung = Messung {
-                kontext: profil.kontext,
-                kv: profil.kv.clone(),
-                ubatch: profil.parameter.ubatch,
-                kv_mib: p.kv,
-                rs_mib: Some(p.rs),
-                rechen_mib: p.rechen,
-                gpu_modell_mib: p.modell,
-                gpu_gesamt_mib: modell_gpu,
-                datum: zeit::datum_uhrzeit(),
-            };
+            let messung = Messung::neu(profil, p, modell_gpu, self.vorhersage, self.bild_mib);
+            let (gewichte, kv, puffer, gesamt) = (gb(p.modell), gb(p.kv + p.rs), gb(p.rechen), gb(messung.gpu_gesamt_mib));
             plan::messung_speichern(id, messung);
-            let (gewichte, kv, puffer, gesamt) = (gb(p.modell), gb(p.kv + p.rs), gb(p.rechen), gb(modell_gpu));
             self.log(format!("Gemessen: Gewichte {gewichte} GB, KV {kv} GB, Puffer {puffer} GB, GPU gesamt ≈ {gesamt} GB"), Art::Info);
         }
         let s = self.gestartet.map_or(0, |g| g.elapsed().as_secs());
@@ -670,6 +678,8 @@ mod tests {
             gestartet: Some(Instant::now()),
             aktiv: None,
             zuletzt: None,
+            vorhersage: Vorhersage::Aus,
+            bild_mib: 0.0,
             gemessen: true,
             benutzt: Instant::now(),
             zaehler: 0.0,
@@ -700,6 +710,8 @@ mod tests {
             gestartet: Some(Instant::now()),
             aktiv: None,
             zuletzt: None,
+            vorhersage: Vorhersage::Aus,
+            bild_mib: 0.0,
             gemessen: true,
             benutzt: Instant::now(),
             zaehler: 0.0,

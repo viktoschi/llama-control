@@ -78,9 +78,11 @@ pub struct Profil {
     pub ohne_bild: bool,
     /// auto | gpu | cache | cpu
     pub modus: String,
-    /// auto | an | aus
+    /// Vorhersage: auto | an (MTP) | dflash | aus
     pub mtp: String,
+    /// so viele Woerter auf einmal, mit MTP und mit DFlash
     pub mtp_n: u32,
+    pub dflash_n: u32,
     pub port: u16,
     pub parameter: Parameter,
     pub ohne_denken: SamplingOhneDenken,
@@ -112,6 +114,7 @@ impl Default for Profil {
             modus: "auto".into(),
             mtp: "auto".into(),
             mtp_n: 2,
+            dflash_n: 4,
             port: 8080,
             parameter: Parameter::default(),
             ohne_denken: SamplingOhneDenken::default(),

@@ -1,10 +1,10 @@
 //! Der Aufruf von llama-server aus Modell, Profil und Speicherplan.
 
-use crate::analyse::Analyse;
+use crate::analyse::{Analyse, ZUSATZ_UBATCH};
 use crate::arbeitsordner::{BEFEHL_SEKUNDEN, VERLASSEN};
 use crate::argumente;
 use crate::konfig::{self, Einstellungen, Modell, Profil};
-use crate::plan::{Modus, Plan};
+use crate::plan::{Modus, Plan, Vorhersage};
 use crate::{bildwerkzeug, weiche};
 use serde_json::json;
 use std::fmt::Display;
@@ -89,8 +89,14 @@ pub fn bauen(modell: &Modell, a: &Analyse, p: &Profil, plan: &Plan, e: &Einstell
             add(&[&"--no-mmproj-offload"]);
         }
     }
-    if plan.mtp_an {
-        add(&[&"--spec-type", &"draft-mtp", &"--spec-draft-n-max", &p.mtp_n.max(1)]);
+    match (plan.vorhersage, &a.dflash) {
+        (Vorhersage::Mtp, _) => add(&[&"--spec-type", &"draft-mtp", &"--spec-draft-n-max", &p.mtp_n.max(1)]),
+        (Vorhersage::Dflash, Some(z)) => {
+            // „draft-dflash“ steht fuer die ganze Familie; welche es ist, sagt die Datei
+            add(&[&"-md", &z.pfad.display(), &"--spec-type", &"draft-dflash"]);
+            add(&[&"--spec-draft-n-max", &p.dflash_n.clamp(1, z.hoechstens), &"--spec-draft-n-ubatch", &ZUSATZ_UBATCH]);
+        }
+        _ => {}
     }
     if p.denken {
         add(&[&"--temp", &q.temp, &"--top-p", &q.top_p, &"--top-k", &q.top_k, &"--min-p", &q.min_p]);
@@ -124,6 +130,8 @@ pub fn als_text(server: &Path, argumente: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyse::Zusatzmodell;
+    use crate::analyse::tests::zusatz;
 
     #[test]
     fn befehl_aus_profil_und_plan() {
@@ -170,9 +178,25 @@ mod tests {
         assert!(t.contains("--load-mode dio") && t.contains("-dev none -ngl 0 --fit off"), "{t}");
 
         p.denken = false;
-        let t = text(&p, &Plan { modus: Modus::Cache, cache_mib: 5000.0, mtp_an: true, ..Default::default() });
+        let t = text(&p, &Plan { modus: Modus::Cache, cache_mib: 5000.0, vorhersage: Vorhersage::Mtp, ..Default::default() });
         assert!(t.contains("--load-mode mmap") && t.contains("-cmoe --moe-cache-mib 5000 --moe-cache-cpu-share 0.90"), "{t}");
-        assert!(t.contains("--spec-draft-n-max 2 --reasoning off --temp 0.7"), "{t}");
+        assert!(t.contains("--spec-type draft-mtp --spec-draft-n-max 2 --reasoning off --temp 0.7"), "{t}");
         assert!(!t.contains("--mmproj") && !t.contains("--repeat-penalty"), "{t}");
+    }
+
+    #[test]
+    fn vorhersage_mit_eigener_datei() {
+        let z = Zusatzmodell { pfad: r"D:\m\dflash2 q8.gguf".into(), hoechstens: 7, ..zusatz() };
+        let a = Analyse { dflash: Some(z), ..Default::default() };
+        let plan = Plan { vorhersage: Vorhersage::Dflash, ..Default::default() };
+        let text = |a: &Analyse, n| {
+            let p = Profil { dflash_n: n, ..Default::default() };
+            argumente::text(&bauen(&Modell::default(), a, &p, &plan, &Einstellungen::default()))
+        };
+        let t = text(&a, 4);
+        let erwartet = r#"-md "D:\m\dflash2 q8.gguf" --spec-type draft-dflash --spec-draft-n-max 4 --spec-draft-n-ubatch 256"#;
+        assert!(t.contains(erwartet) && !t.contains("draft-mtp"), "{t}");
+        assert!(text(&a, 20).contains("--spec-draft-n-max 7 "), "mehr kann diese Datei nicht");
+        assert!(!text(&Analyse::default(), 4).contains("--spec"), "ohne Datei auch kein Befehl");
     }
 }

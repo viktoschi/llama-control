@@ -74,7 +74,7 @@ const MOTIVE: &[Motiv] = &[
     Motiv { name: "20_neues_profil", dialog: Some(|| Dialog::NeuesProfil("Lange Texte".into())), ..MOTIV },
     Motiv { name: "21_profil_loeschen", dunkel: false, dialog: Some(|| Dialog::ProfilLoeschen), ..MOTIV },
     Motiv { name: "17_klick_info_profil", klick: Some((368.0, 176.0)), ..MOTIV },
-    Motiv { name: "18_klick_klappkarte", klick: Some((413.0, 487.0)), ..MOTIV },
+    Motiv { name: "18_klick_klappkarte", klick: Some((413.0, 556.0)), ..MOTIV },
     Motiv { name: "22_hilfsmodell", hilfsmodell: true, ..MOTIV },
     Motiv { name: "23_hinzufuegen", hinzufuegen: Some(""), ..MOTIV },
     Motiv { name: "24_suche", hinzufuegen: Some("beliebt"), ..MOTIV },

@@ -22,6 +22,9 @@ endpoint for all your models.** Written in Rust (egui). No browser UI.
 - **Finds and downloads models.** Search Hugging Face for GGUF models and see for each version whether it fits your GPU before you
   download it. Downloads can be paused and continue after a lost connection, standby or a restart.
 - **Compares profiles.** Loads each profile of a model in turn and measures reading and writing speed, GPU and RAM.
+- **Faster answers with MTP or DFlash2.** Several words are guessed ahead and checked in one step, without changing the quality of the
+  answer. MTP is built into some models. For DFlash2, put the draft GGUF into the folder of its model (the file name must contain
+  `dflash`). Llama Control checks that both belong together and then uses it by default. Needs llama.cpp b13382 or newer.
 - **Quick chat from any program.** A hotkey opens a small chat window with the loaded model. Off by default, and full-screen programs
   keep the key.
 - **Works with Claude Code and Codex.** Ready-made lines connect them to your local model without touching your account settings.

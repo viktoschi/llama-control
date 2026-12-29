@@ -79,6 +79,12 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
   legt lieber den Bildteil auf die CPU, als in den Cache-Modus zu gehen.
 - **Engram-Wahl:** alle Fassungen im Modellordner und in `engram\` (eingebaut IQ4_NL, Q5_1, Q8_0, BF16) mit
   Größe und KLD (Unsloth), dazu Dateien aus `"engram_dateien"` in `modelle.json`; Ablage SSD (`--lazy-mode on`) oder RAM (`off`). Externe Fassung über `--ple`.
+- **Schneller decodieren:** Mehrere Wörter werden im Voraus geraten und in einem Schritt geprüft; die Antwort bleibt gleich gut.
+  **MTP** bringen manche Modelle mit. **DFlash2** ist eine eigene kleine GGUF-Datei für genau ein Modell. Sie gehört in dessen Ordner
+  oder in `dflash\` darunter und braucht „dflash“ im Namen. Llama Control sieht nach, ob sie zum Modell passt, und nimmt sie bei
+  „Auto“ statt MTP. Reicht der Grafikspeicher nur ohne Vorhersage, lässt „Auto“ sie weg. Nötig ist llama.cpp ab Build 13382.
+  Dateien für Qwen4, die vor Mitte Dezember 2026 umgewandelt wurden, fehlt ein Eintrag (`dflash.target_feature_tap`). Damit rät
+  DFlash2 meist falsch, „Auto“ bleibt dann bei MTP.
 - **Messungen:** Nach jedem Start liest die Steuerung die Puffer aus `logs\start.log` (`-lv 4`) und den
   GPU-Zuwachs und speichert sie in `messwerte.json`. Der nächste Plan rechnet damit.
 - **Startmodelle:** Wer noch kein Modell hat, lädt beim ersten Start oder unter „Modelle hinzufügen“ mit einem Klick MiniCPM5 1B (0,7 GB)
@@ -295,6 +301,9 @@ Vor dem Packen laufen `cargo test` und `LlamaControl.exe --plan` als Selbsttest.
   87 tok/s. Der Start dauerte im Schnitt 23 statt 53 s, auf einer SSD mit stark schwankendem Tempo.
 - MTP mit Tiefe 2 bringt rund 20 bis 30 % mehr Tempo und braucht 0,9 GB mehr GPU. Tiefe 1 ist langsamer als ganz ohne,
   Tiefe 3 schwankt stark.
+- DFlash2 mit Tiefe 4 statt MTP mit Tiefe 2 (29.12.2026, b13792): im Schnitt über acht kurze Aufgaben 168 statt 150 tok/s, ganz ohne
+  Vorhersage 119. Schneller sind JSON (+41 %), Texte korrigieren (+28 %) und Code in langen Dateien (+15 %). Erklären, Erzählen und
+  Tabellen dauern gleich lang, deutscher Text zu einer langen Datei 5 % länger. Es braucht 0,3 GB weniger Grafikspeicher als MTP.
 - llama.cpp hält sonst bis zu **8 GB Prompt-Cache im RAM** (`--cache-ram`, Standard 8192). Profilwert jetzt 2048.
 - `--moe-cache-cpu-share 0.90` aus dem Reddit-Post gilt für einen kleinen Cache. Fasst der Cache fast alle
   Experten, setzt die Steuerung 0.

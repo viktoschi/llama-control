@@ -69,8 +69,8 @@ enum Ende {
     Fremd,
 }
 
-/// Der Text, den jedes Profil liest: die eigene Anleitung. Mit echten Saetzen raet das schnellere Decodieren (MTP) so oft
-/// richtig wie im Alltag.
+/// Der Text, den jedes Profil liest: die eigene Anleitung. Mit echten Saetzen raten MTP und DFlash so oft richtig wie
+/// im Alltag.
 const TEXT: &str = include_str!("../README.de.md");
 /// So viele Zeichen davon, ungefaehr 2000 Token
 const LESEN: usize = 6000;

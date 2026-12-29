@@ -61,16 +61,28 @@ pub fn installierter_build() -> Option<u32> {
     build.or_else(|| hoechste_nummer(&llama_ordner(), r"(?i)llama-b(\d+)-bin-win"))
 }
 
-/// Kennt das installierte llama.cpp diese Bauart eines Modells? Ihre Namen stehen in seiner Bibliothek.
-/// None = laesst sich nicht feststellen
+/// Kennt das installierte llama.cpp diese Bauart eines Modells? None = laesst sich nicht feststellen
 pub fn kennt(bauart: &str) -> Option<bool> {
-    let bibliothek = std::fs::read(server_finden()?.with_file_name("llama.dll")).ok()?;
+    nennt(&bibliothek("llama.dll")?, "llama", bauart)
+}
+
+/// Liest es aus einer DFlash2-Datei, an welcher Stelle sie mitliest? Das geht seit Build 13382; vorher riet sie bei Qwen4
+/// fast immer falsch. None = laesst sich nicht feststellen
+pub fn kennt_dflash2() -> Option<bool> {
+    nennt(&bibliothek("llama-common.dll")?, "--spec-draft-n-max", "dflash.target_feature_tap")
+}
+
+fn bibliothek(name: &str) -> Option<Vec<u8>> {
+    std::fs::read(server_finden()?.with_file_name(name)).ok()
+}
+
+/// Steht dieser Name in der Bibliothek? Nur wenn wenigstens `immer` zu finden ist, sagt sein Fehlen etwas aus.
+fn nennt(bibliothek: &[u8], immer: &str, name: &str) -> Option<bool> {
     let enthaelt = |name: &str| {
         let gesucht = [name.as_bytes(), b"\0"].concat();
         bibliothek.windows(gesucht.len()).any(|stelle| stelle == gesucht)
     };
-    // nur wenn wenigstens die aelteste Bauart zu finden ist, sagt das Fehlen einer anderen etwas aus
-    enthaelt("llama").then(|| enthaelt(bauart))
+    enthaelt(immer).then(|| enthaelt(name))
 }
 
 /// Hauptversion der CUDA-Laufzeit (cudart64_13.dll) in diesem Ordner
@@ -289,6 +301,18 @@ mod tests {
         assert!(installieren_nach(&[zip], &ziel).is_err());
         assert_eq!(lesen(&server), "zwei");
         std::fs::remove_dir_all(&ordner).unwrap();
+    }
+
+    #[test]
+    fn namen_in_der_bibliothek() {
+        let dflash2 = |inhalt: &[u8]| nennt(inhalt, "--spec-draft-n-max", "dflash.target_feature_tap");
+        assert_eq!(dflash2(b"\x01--spec-draft-n-max\0dflash.target_feature_tap\0"), Some(true));
+        // aeltere Fassung: kennt den Startbefehl, den Eintrag noch nicht
+        assert_eq!(dflash2(b"\x01--spec-draft-n-max\0dflash.target_layers\0"), Some(false));
+        // eine ganz andere Datei sagt nichts aus
+        assert_eq!(dflash2(b"MZ\0\0dflash.target_layers\0"), None);
+        // der Name muss dort enden: „dflash“ ist nicht „dflash2“
+        assert_eq!(nennt(b"llama\0dflash2\0", "llama", "dflash"), Some(false));
     }
 
     #[test]

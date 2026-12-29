@@ -84,13 +84,18 @@ fn plan_ausgeben(m: &Modell, a: &Analyse, ms: u128, speicher: &Speicher) {
     for f in &a.engramme {
         println!("  Engram: {} · {} GB", f.titel(), gb(f.mib));
     }
+    if let Some(z) = &a.dflash {
+        let alt = if z.veraltet { " · veraltet" } else { "" };
+        println!("  {}: {} · {:.0} MiB · Tiefe bis {}{alt}", z.name, z.pfad.display(), z.mib + z.kv_mib, z.hoechstens);
+    }
     let p = konfig::profil_zuletzt(m);
     let plan = plan::planen(m, a, &p, plan::messungen_laden().get(&m.id), speicher);
     println!(
-        "  Profil {} · Kontext {} · Modus {} · GPU {} GB · RAM {} GB · Cache {} MiB · KV {:.1} KiB ({}) · Ampel {:?}",
+        "  Profil {} · Kontext {} · Modus {} · Vorhersage {} · GPU {} GB · RAM {} GB · Cache {} MiB · KV {:.1} KiB ({}) · Ampel {:?}",
         p.name,
         p.kontext,
         plan.modus,
+        plan.vorhersage.name(a),
         gb(plan.gpu_bedarf()),
         gb(plan.ram_bedarf()),
         plan.cache_mib,

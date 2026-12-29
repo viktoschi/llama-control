@@ -602,7 +602,8 @@ pub fn speicherbalken(ui: &mut egui::Ui, name: &str, teile: &[(Teil, f64)], gesa
     });
     marken(ui, |ui| {
         ui.add_space(EINZUG + 8.0);
-        for (t, mib) in teile {
+        // was gerundet 0,0 GB ergibt, sagt hier nichts aus
+        for (t, mib) in teile.iter().filter(|t| t.1 >= 51.2) {
             farbfeld(ui, teil_farbe(*t), &format!("{} {}", t.name(), gb(*mib)));
             ui.add_space(8.0);
         }

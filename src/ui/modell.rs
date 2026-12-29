@@ -7,7 +7,7 @@ use super::hilfe;
 use crate::analyse::{Analyse, engram_waehlen};
 use crate::kern::{Befehl, Zustand};
 use crate::konfig::{self, Empfehlung, Modell, Profil};
-use crate::plan::{Ampel, Modus, Plan};
+use crate::plan::{Ampel, Modus, Plan, Teil, Vorhersage};
 use crate::speicher::gb;
 use crate::{litellm, llamacpp, startbefehl, weiche};
 use eframe::egui::{self, RichText};
@@ -256,7 +256,8 @@ fn speicherplan(ui: &mut egui::Ui, plan: &Plan, a: &Analyse) {
             Modus::Gpu => "alles auf der GPU".into(),
             Modus::Cpu => "nur CPU, die GPU bleibt frei".into(),
             Modus::Cache => {
-                let anteil = 100.0 * plan.cache_mib / a.experten_mib.max(1.0);
+                let experten: f64 = plan.ram.iter().filter(|t| t.0 == Teil::Experten).map(|t| t.1).sum();
+                let anteil = 100.0 * plan.cache_mib / experten.max(1.0);
                 format!("Experten-Cache {} GB, etwa {anteil:.0} % der Experten auf der GPU", gb(plan.cache_mib))
             }
         };
@@ -264,7 +265,7 @@ fn speicherplan(ui: &mut egui::Ui, plan: &Plan, a: &Analyse) {
             titel(ui, "Speicherplan");
             punkt(ui, ton);
             ui.label(fett(urteil).color(ton.farbe(&farben(ui))));
-            rechts(ui, |ui| hinweis(ui, verteilung).on_hover_text(einzelheiten(plan)));
+            rechts(ui, |ui| hinweis(ui, verteilung).on_hover_text(einzelheiten(plan, a)));
         });
         let s = &plan.speicher;
         if plan.modus != Modus::Cpu {
@@ -282,16 +283,18 @@ fn speicherplan(ui: &mut egui::Ui, plan: &Plan, a: &Analyse) {
     });
 }
 
-fn einzelheiten(plan: &Plan) -> String {
+fn einzelheiten(plan: &Plan, a: &Analyse) -> String {
     let bild = match (plan.bild_an, plan.bild_gpu) {
         (false, _) => "aus",
         (true, true) => "auf der GPU",
         (true, false) => "auf der CPU",
     };
-    let mtp = if plan.mtp_an { "an" } else { "aus" };
     let mut t = format!(
-        "Kontext: {:.1} KiB je Token ({})\nRechenpuffer: {}\nMTP: {mtp}\nBildteil: {bild}",
-        plan.kv_kib, plan.kv_quelle, plan.rechen_quelle
+        "Kontext: {:.1} KiB je Token ({})\nRechenpuffer: {}\nSchneller decodieren: {}\nBildteil: {bild}",
+        plan.kv_kib,
+        plan.kv_quelle,
+        plan.rechen_quelle,
+        plan.vorhersage.name(a)
     );
     if plan.modus != Modus::Cpu {
         t += &format!("\nGanz auf die GPU passen zurzeit bis zu {}K Kontext", plan.kontext_gpu / 1024);
@@ -367,16 +370,7 @@ fn laden(ui: &mut egui::Ui, p: &mut Profil, a: Option<&Analyse>) {
     if a.ist_moe() {
         experten_cache(ui, p, a.experten_mib as u32);
     }
-    if a.hat_mtp {
-        zeile(ui, "Schneller decodieren (MTP)", |ui| {
-            segmente(ui, &mut p.mtp, &[("auto", "Auto"), ("an", "An"), ("aus", "Aus")]);
-            if p.mtp != "aus" {
-                ui.add_space(8.0);
-                hinweis(ui, "Tiefe");
-                ui.add(egui::DragValue::new(&mut p.mtp_n).range(1..=4).speed(0.05));
-            }
-        });
-    }
+    vorhersage(ui, p, a);
     if a.mmproj_mib > 0.0 {
         zeile(ui, "Bilder verstehen", |ui| {
             let mut an = !p.ohne_bild;
@@ -388,6 +382,29 @@ fn laden(ui: &mut egui::Ui, p: &mut Profil, a: Option<&Analyse>) {
             }
         });
     }
+}
+
+/// Zur Wahl steht nur, was dieses Modell mitbringt oder neben ihm liegt. Fehlt die gewaehlte Datei, sagt es der Speicherplan.
+fn vorhersage(ui: &mut egui::Ui, p: &mut Profil, a: &Analyse) {
+    let mut wahl = vec![("auto", "Auto")];
+    wahl.extend(a.dflash.iter().map(|z| ("dflash", z.name)));
+    wahl.extend(a.hat_mtp.then_some(("an", "MTP")));
+    if wahl.len() == 1 && p.mtp != "dflash" {
+        return;
+    }
+    wahl.push(("aus", "Aus"));
+    zeile(ui, "Schneller decodieren", |ui| {
+        segmente(ui, &mut p.mtp, &wahl);
+        let (tiefe, hoechstens) = match (Vorhersage::gewuenscht(a, p).0, &a.dflash) {
+            (Vorhersage::Mtp, _) => (&mut p.mtp_n, 4),
+            (Vorhersage::Dflash, Some(z)) => (&mut p.dflash_n, z.hoechstens),
+            _ => return,
+        };
+        ui.add_space(8.0);
+        hinweis(ui, "Tiefe");
+        ui.add(egui::DragValue::new(tiefe).range(1..=hoechstens).speed(0.05))
+            .on_hover_text("So viele Wörter auf einmal. Mehr ist nicht immer schneller, denn falsch geratene kosten Zeit.");
+    });
 }
 
 fn experten_cache(ui: &mut egui::Ui, p: &mut Profil, experten_mib: u32) {

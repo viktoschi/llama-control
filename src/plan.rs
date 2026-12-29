@@ -4,14 +4,55 @@
 use crate::analyse::{Analyse, EngramFassung, engram_waehlen};
 use crate::konfig::{self, Modell, Profil};
 use crate::speicher::{Speicher, gb};
+use crate::zeit;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
 /// Treiber, Fragmentierung, CUDA-Graphs. Qwen4 am 05.12. real ~21,6 GB = Gewichte 19,1 + KV + Puffer + Bild.
 const RESERVE_MIB: f64 = 512.0;
+/// Was der Bildteil auf der GPU ausser seinen Gewichten braucht; bei Qwen4 sind es 265 MiB
+const BILD_PUFFER_MIB: f64 = 265.0;
+/// So viel belegt CUDA mindestens, ohne dass es im Protokoll steht (gemessen 270 bis 420 MiB)
+const CUDA_MIB: f64 = 250.0;
 /// kleiner wird der Experten-Cache nie angelegt
 const CACHE_MINDESTENS_MIB: f64 = 2000.0;
+
+// ---------------------------------------------------------------- Vorhersage
+
+/// Womit das Modell mehrere Woerter auf einmal vorhersagt
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vorhersage {
+    #[default]
+    Aus,
+    /// mit dem MTP-Teil des Modells
+    Mtp,
+    /// mit der eigenen Datei daneben
+    Dflash,
+}
+
+impl Vorhersage {
+    /// Was das Profil will, und ob es das fest gewaehlt hat. „Auto“ nimmt die eigene Datei, wenn eine da ist, sonst MTP.
+    pub fn gewuenscht(a: &Analyse, p: &Profil) -> (Vorhersage, bool) {
+        match p.mtp.as_str() {
+            "aus" => (Vorhersage::Aus, true),
+            "an" if a.hat_mtp => (Vorhersage::Mtp, true),
+            "dflash" if a.dflash.is_some() => (Vorhersage::Dflash, true),
+            _ if a.dflash.as_ref().is_some_and(|z| !z.veraltet) => (Vorhersage::Dflash, false),
+            _ if a.hat_mtp => (Vorhersage::Mtp, false),
+            _ => (Vorhersage::Aus, false),
+        }
+    }
+
+    pub fn name(self, a: &Analyse) -> &'static str {
+        match self {
+            Vorhersage::Aus => "aus",
+            Vorhersage::Mtp => "MTP",
+            Vorhersage::Dflash => a.dflash.as_ref().map_or("DFlash", |z| z.name),
+        }
+    }
+}
 
 // ---------------------------------------------------------------- Messwerte
 
@@ -29,10 +70,41 @@ pub struct Messung {
     pub rechen_mib: f64,
     pub gpu_modell_mib: f64,
     pub gpu_gesamt_mib: f64,
+    /// womit das Modell dabei vorhersagte; alte Messungen nennen es nicht
+    pub vorhersage: Option<Vorhersage>,
+    /// Bildteil auf der GPU, wie er geplant war; in der Gesamtsumme enthalten
+    pub bild_mib: f64,
     pub datum: String,
 }
 
 impl Messung {
+    /// `zuwachs` ist, was seit dem Start an Grafikspeicher dazukam
+    pub fn neu(p: &Profil, puffer: Puffer, zuwachs: f64, vorhersage: Vorhersage, bild_mib: f64) -> Messung {
+        // Ist die Karte fast voll, schiebt Windows andere Programme hinaus, und der Zuwachs faellt zu klein aus
+        let mindestens = puffer.modell + puffer.kv + puffer.rs + puffer.rechen + bild_mib + CUDA_MIB;
+        Messung {
+            kontext: p.kontext,
+            kv: p.kv.clone(),
+            ubatch: p.parameter.ubatch,
+            kv_mib: puffer.kv,
+            rs_mib: Some(puffer.rs),
+            rechen_mib: puffer.rechen,
+            gpu_modell_mib: puffer.modell,
+            gpu_gesamt_mib: zuwachs.max(mindestens),
+            vorhersage: Some(vorhersage),
+            bild_mib,
+            datum: zeit::datum_uhrzeit(),
+        }
+    }
+
+    /// Dieselbe Messung ohne Bildteil und ohne das, was die Vorhersage brauchte. Alte nennen sie nicht, damals gab es nur MTP.
+    fn nur_modell(&self, a: &Analyse, wunsch: Vorhersage) -> Messung {
+        let damals = if a.hat_mtp && wunsch != Vorhersage::Aus { Vorhersage::Mtp } else { Vorhersage::Aus };
+        let v = Bedarf::der_vorhersage(self.vorhersage.unwrap_or(damals), a, self.kontext);
+        let gesamt = self.gpu_gesamt_mib - v.summe() - self.bild_mib;
+        Messung { kv_mib: (self.kv_mib - v.kv).max(0.0), gpu_gesamt_mib: gesamt.max(0.0), bild_mib: 0.0, ..self.clone() }
+    }
+
     /// (KiB je Token bei q8_0, fester Anteil in MiB) fuer die globalen Schichten; der Fensteranteil ist abgezogen
     fn kv_anteile(&self, a: &Analyse) -> Option<(f64, f64)> {
         if self.kontext == 0 || self.kv_mib <= 0.0 {
@@ -96,6 +168,7 @@ pub struct Puffer {
 pub fn protokoll_auswerten(text: &str) -> Option<Puffer> {
     let re = regex::Regex::new(r"(?i)(CUDA\d+)[^\n]*?\b(model|KV|compute|RS)\b[^\n]*?buffer size\s*=\s*([\d.]+)\s*MiB").ok()?;
     let mut puffer = None;
+    let mut rechen: BTreeMap<&str, f64> = BTreeMap::new();
     for c in re.captures_iter(text) {
         let p = puffer.get_or_insert_with(Puffer::default);
         let wert: f64 = c[3].parse().unwrap_or(0.0);
@@ -103,10 +176,14 @@ pub fn protokoll_auswerten(text: &str) -> Option<Puffer> {
             "model" => p.modell += wert,
             "kv" => p.kv += wert,
             "rs" => p.rs += wert,
-            _ => p.rechen += wert,
+            // Modell und Vorhersage nennen ihn beide, auch mehrmals; auf jeder Karte teilen sie sich den groessten
+            _ => {
+                let groesster = rechen.entry(c.get(1).map_or("", |karte| karte.as_str())).or_default();
+                *groesster = groesster.max(wert);
+            }
         }
     }
-    puffer
+    puffer.map(|p| Puffer { rechen: rechen.values().sum(), ..p })
 }
 
 // ---------------------------------------------------------------- Plan
@@ -181,7 +258,7 @@ pub struct Plan {
     pub speicher: Speicher,
     /// Groesse des Experten-Cache; 0 ohne Cache
     pub cache_mib: f64,
-    pub mtp_an: bool,
+    pub vorhersage: Vorhersage,
     pub bild_an: bool,
     pub bild_gpu: bool,
     pub engram: Option<EngramFassung>,
@@ -209,6 +286,11 @@ impl Plan {
         Self::summe(&self.ram)
     }
 
+    /// Was davon der Bildteil auf der GPU braucht
+    pub fn bild_gpu_mib(&self) -> f64 {
+        self.gpu.iter().find(|t| t.0 == Teil::Bild).map_or(0.0, |t| t.1)
+    }
+
     pub fn ampel(&self) -> Ampel {
         let (gpu, ram) = (self.gpu_bedarf(), self.ram_bedarf());
         let (gpu_frei, ram_frei) = (self.speicher.gpu_frei, self.speicher.ram_frei);
@@ -224,24 +306,61 @@ impl Plan {
     }
 }
 
-/// Was ausser Gewichten und Bildteil auf die GPU muss (MiB)
-struct Nebenbedarf {
+/// Was das Modell ausser dem Bildteil braucht, wenn es ganz auf der GPU liegt (MiB)
+#[derive(Debug, Clone, Copy, Default)]
+struct Bedarf {
+    dicht: f64,
+    experten: f64,
     kv: f64,
-    /// davon der Anteil, der mit dem Kontext waechst
-    kv_wachsend: f64,
+    /// so waechst der KV-Cache mit dem Kontext: KiB je Token
+    kv_kib: f64,
     rechen: f64,
     reserve: f64,
+}
+
+impl Bedarf {
+    /// Was eine Vorhersage dazu braucht
+    fn der_vorhersage(art: Vorhersage, a: &Analyse, kontext: u32) -> Bedarf {
+        /// darin liegt, was sie dem Modell beim Rechnen abschaut; bei Qwen4 sind es 64 bis 96 MiB
+        const PUFFER: f64 = 100.0;
+        let (dicht, experten, kv_fest, kv_kib) = match (art, &a.dflash) {
+            (Vorhersage::Mtp, _) => (a.mtp.dicht, a.mtp.experten, 0.0, a.mtp_kv_kib),
+            (Vorhersage::Dflash, Some(z)) => (z.mib, 0.0, z.kv_mib, z.kv_kib),
+            _ => return Bedarf::default(),
+        };
+        Bedarf { dicht, experten, kv: kv_fest + kv_kib * kontext as f64 / 1024.0, kv_kib, rechen: PUFFER, reserve: 0.0 }
+    }
+
+    fn plus(self, b: Bedarf) -> Bedarf {
+        Bedarf {
+            dicht: self.dicht + b.dicht,
+            experten: self.experten + b.experten,
+            kv: self.kv + b.kv,
+            kv_kib: self.kv_kib + b.kv_kib,
+            rechen: self.rechen + b.rechen,
+            reserve: self.reserve + b.reserve,
+        }
+    }
+
+    fn summe(&self) -> f64 {
+        self.dicht + self.experten + self.kv + self.rechen + self.reserve
+    }
 }
 
 pub fn planen(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messung>, speicher: &Speicher) -> Plan {
     let mut plan = Plan { speicher: *speicher, ..Plan::default() };
     let frei = speicher.gpu_frei;
-    let neben = nebenbedarf(modell, a, p, messung, &mut plan);
-    let ganz = a.gewichte_mib() + neben.kv + neben.rechen + neben.reserve;
-    plan.fehlt_gpu = (ganz - frei).max(0.0);
+    let (wunsch, fest) = Vorhersage::gewuenscht(a, p);
+    let messung = messung.map(|m| m.nur_modell(a, wunsch));
+    let ohne = grundbedarf(modell, a, p, messung.as_ref(), &mut plan);
+    let mit = ohne.plus(Bedarf::der_vorhersage(wunsch, a, p.kontext));
+    // „Auto“ verzichtet lieber auf die Vorhersage, als dass das Modell nicht mehr ganz auf die GPU passt
+    let mindestens = if fest { mit } else { ohne };
+    let fehlt = mindestens.summe() - frei;
+    plan.fehlt_gpu = fehlt.max(0.0);
     // wie viel Kontext ganz auf die GPU passt, wenn alles andere bleibt (der Bildteil darf auf die CPU)
-    if plan.kv_kib > 0.0 {
-        let token = (frei - (ganz - neben.kv_wachsend)) * 1024.0 / plan.kv_kib;
+    if mindestens.kv_kib > 0.0 {
+        let token = p.kontext as f64 - fehlt * 1024.0 / mindestens.kv_kib;
         let grenze = if a.kontext_max > 0 { a.kontext_max } else { u32::MAX };
         plan.kontext_gpu = ((token.max(0.0) as u64).min(grenze as u64) / 1024 * 1024) as u32;
     }
@@ -252,60 +371,61 @@ pub fn planen(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messung
         "gpu" => Modus::Gpu,
         "cache" => Modus::Cache,
         // lieber den Bildteil auf die CPU als in den (viel langsameren) Experten-Cache
-        _ if ganz <= frei => Modus::Gpu,
+        _ if fehlt <= 0.0 => Modus::Gpu,
         _ => Modus::Cache,
     };
     let auf_gpu = plan.modus == Modus::Gpu;
-    plan.mtp_an = a.hat_mtp
-        && match p.mtp.as_str() {
-            "an" => true,
-            "aus" => false,
-            _ => auf_gpu,
-        };
+    let vorhersagen = fest || (auf_gpu && mit.summe() <= frei);
+    let b = if vorhersagen { mit } else { ohne };
+    plan.vorhersage = if vorhersagen { wunsch } else { Vorhersage::Aus };
+    plan.kv_kib = b.kv_kib;
+    let ganz = b.summe();
     plan.bild_an = !p.ohne_bild && a.mmproj_mib > 0.0;
+    let bild = a.mmproj_mib + BILD_PUFFER_MIB;
     plan.bild_gpu = plan.bild_an
         && match p.bild_ort.as_str() {
             "gpu" => true,
             "cpu" => false,
-            _ => auf_gpu && (p.modus != "auto" || ganz + a.mmproj_mib <= frei),
+            _ => auf_gpu && (p.modus != "auto" || ganz + bild <= frei),
         };
 
     if plan.modus == Modus::Cpu {
         plan.bild_gpu = false;
-        let teile = [(Teil::Dicht, a.dicht_mib), (Teil::Experten, a.experten_mib), (Teil::Kv, neben.kv), (Teil::Rechen, neben.rechen)];
+        let teile = [(Teil::Dicht, b.dicht), (Teil::Experten, b.experten), (Teil::Kv, b.kv), (Teil::Rechen, b.rechen)];
         plan.ram.extend(teile.into_iter().filter(|(_, mib)| *mib > 0.0));
         if plan.bild_an {
             plan.ram.push((Teil::Bild, a.mmproj_mib));
         }
         return restliches(plan, a, p);
     }
-    plan.gpu.push((Teil::Dicht, a.dicht_mib));
+    plan.gpu.push((Teil::Dicht, b.dicht));
     let reserve = if auf_gpu {
         if a.ist_moe() {
-            plan.gpu.push((Teil::Experten, a.experten_mib));
+            plan.gpu.push((Teil::Experten, b.experten));
         } else if ganz > frei {
             plan.hinweise
                 .push("Das Modell passt nicht ganz in den freien Grafikspeicher. Kontext verkleinern oder GPU-Layer senken.".into());
         }
-        neben.reserve
+        b.reserve
     } else {
-        let reserve = neben.reserve.max(RESERVE_MIB);
-        let bild = if plan.bild_gpu { a.mmproj_mib } else { 0.0 };
-        let platz = frei - (a.dicht_mib + neben.kv + neben.rechen + reserve + bild);
-        cache_planen(&mut plan, a, p, platz);
+        let reserve = b.reserve.max(RESERVE_MIB);
+        let bild_gpu = if plan.bild_gpu { bild } else { 0.0 };
+        let platz = frei - (b.dicht + b.kv + b.rechen + reserve + bild_gpu);
+        cache_planen(&mut plan, b.experten, p, platz);
         reserve
     };
-    plan.gpu.push((Teil::Kv, neben.kv));
-    plan.gpu.push((Teil::Rechen, neben.rechen));
-    if plan.bild_an {
-        let ort = if plan.bild_gpu { &mut plan.gpu } else { &mut plan.ram };
-        ort.push((Teil::Bild, a.mmproj_mib));
+    plan.gpu.push((Teil::Kv, b.kv));
+    plan.gpu.push((Teil::Rechen, b.rechen));
+    if plan.bild_gpu {
+        plan.gpu.push((Teil::Bild, bild));
+    } else if plan.bild_an {
+        plan.ram.push((Teil::Bild, a.mmproj_mib));
     }
     plan.gpu.push((Teil::Reserve, reserve));
     restliches(plan, a, p)
 }
 
-/// Was nicht davon abhaengt, wo das Modell liegt: Engram und Trainingskontext
+/// Was nicht davon abhaengt, wo das Modell liegt: Engram, Trainingskontext und die Datei fuer DFlash
 fn restliches(mut plan: Plan, a: &Analyse, p: &Profil) -> Plan {
     plan.engram = engram_waehlen(&a.engramme, &p.engram).cloned();
     if let Some(e) = &plan.engram {
@@ -315,11 +435,20 @@ fn restliches(mut plan: Plan, a: &Analyse, p: &Profil) -> Plan {
     if p.kontext > a.kontext_max && a.kontext_max > 0 {
         plan.hinweise.push(format!("Kontext über dem Trainingswert des Modells ({}).", a.kontext_max));
     }
+    if p.mtp == "dflash" {
+        let text = match &a.dflash {
+            None => "Im Ordner des Modells liegt keine passende DFlash2-Datei. Bis eine da ist, gilt „Auto“.",
+            Some(z) if z.veraltet => "Diese DFlash2-Datei ist eine ältere Fassung und rät oft falsch. Mit MTP ist das Modell schneller.",
+            Some(_) => return plan,
+        };
+        plan.hinweise.push(text.into());
+    }
     plan
 }
 
-/// KV-Cache, Rechenpuffer und Reserve: gemessen, wenn das Modell schon einmal lief, sonst geschaetzt
-fn nebenbedarf(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messung>, plan: &mut Plan) -> Nebenbedarf {
+/// Bedarf ohne Vorhersage. KV-Cache, Rechenpuffer und Reserve sind gemessen, wenn das Modell schon einmal lief, sonst geschaetzt.
+fn grundbedarf(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messung>, plan: &mut Plan) -> Bedarf {
+    let (dicht, experten) = (a.dicht_mib - a.mtp.dicht, a.experten_mib - a.mtp.experten);
     // KV je Token: Messung > Eintrag in modelle.json > Schaetzung aus dem GGUF
     let ((kib_q8, kv_fest), kv_quelle) = if let Some(k) = messung.and_then(|m| m.kv_anteile(a)) {
         (k, "gemessen")
@@ -329,10 +458,9 @@ fn nebenbedarf(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messun
         ((a.kv_kib_q8, 0.0), "geschätzt")
     };
     let faktor = kv_faktor(&p.kv);
-    plan.kv_kib = kib_q8 * faktor;
+    let kv_kib = kib_q8 * faktor;
     plan.kv_quelle = kv_quelle;
-    let kv_wachsend = p.kontext as f64 * plan.kv_kib / 1024.0;
-    let kv = kv_wachsend + kv_fest + fenster_mib(a, p.kontext, p.parameter.ubatch) * faktor;
+    let kv = p.kontext as f64 * kv_kib / 1024.0 + kv_fest + fenster_mib(a, p.kontext, p.parameter.ubatch) * faktor;
 
     let ubatch = p.parameter.ubatch.max(64) as f64;
     let (rechen, quelle) = match messung {
@@ -344,10 +472,9 @@ fn nebenbedarf(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messun
     // Gibt es eine Messung, bei der alles auf der GPU lag und die ihre KV-Werte nennt, gilt deren
     // Gesamtsumme. Was darin mit den Einstellungen von damals gerechnet wurde (KV, Rechenpuffer),
     // nehmen wir heraus und setzen die Werte dieses Profils ein; sonst verfaelscht ein anderer
-    // Kontext, ein anderes KV-Format oder ein anderer ubatch die Summe. Das Protokoll listet
-    // MTP-Puffer doppelt; der Rest wird zur Reserve.
+    // Kontext, ein anderes KV-Format oder ein anderer ubatch die Summe. Der Rest wird zur Reserve.
     let voll_gemessen = messung.filter(|m| m.gpu_modell_mib >= 0.9 * a.gewichte_mib() && m.gpu_gesamt_mib > 0.0 && kv_quelle == "gemessen");
-    let Some(m) = voll_gemessen else { return Nebenbedarf { kv, kv_wachsend, rechen, reserve: RESERVE_MIB } };
+    let Some(m) = voll_gemessen else { return Bedarf { dicht, experten, kv, kv_kib, rechen, reserve: RESERVE_MIB } };
     plan.rechen_quelle = "aus Gesamtmessung";
     let kv_alt = m.kv_mib + m.rs_mib.unwrap_or(0.0);
     let rechen_alt = (m.rechen_mib > 0.0 && m.ubatch > 0).then_some(m.rechen_mib);
@@ -355,13 +482,13 @@ fn nebenbedarf(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messun
     if let Some(alt) = rechen_alt {
         gesamt += rechen - alt;
     }
-    let rest = gesamt - (a.gewichte_mib() + kv + rechen);
-    Nebenbedarf { kv, kv_wachsend, rechen: (rechen + rest.min(0.0)).max(0.0), reserve: rest.max(0.0) }
+    let rest = gesamt - (dicht + experten + kv + rechen);
+    Bedarf { dicht, experten, kv, kv_kib, rechen: (rechen + rest.min(0.0)).max(0.0), reserve: rest.max(0.0) }
 }
 
 /// Experten in den RAM, dazu ein Cache auf der GPU im Platz, der dort bleibt
-fn cache_planen(plan: &mut Plan, a: &Analyse, p: &Profil, platz: f64) {
-    let mut cache = if p.cache_mib > 0 { p.cache_mib as f64 } else { platz.min(a.experten_mib) };
+fn cache_planen(plan: &mut Plan, experten: f64, p: &Profil, platz: f64) {
+    let mut cache = if p.cache_mib > 0 { p.cache_mib as f64 } else { platz.min(experten) };
     if cache < CACHE_MINDESTENS_MIB {
         cache = CACHE_MINDESTENS_MIB;
         plan.hinweise.push(format!(
@@ -371,11 +498,11 @@ fn cache_planen(plan: &mut Plan, a: &Analyse, p: &Profil, platz: f64) {
     }
     plan.cache_mib = cache.floor();
     plan.gpu.push((Teil::Cache, plan.cache_mib));
-    plan.ram.push((Teil::Experten, a.experten_mib));
-    if a.experten_mib > plan.speicher.ram_frei {
+    plan.ram.push((Teil::Experten, experten));
+    if experten > plan.speicher.ram_frei {
         plan.hinweise.push(format!(
             "Die Experten ({} GB) passen nicht in den freien RAM ({} GB) und werden teils von der SSD nachgelesen. Das wird langsam.",
-            gb(a.experten_mib),
+            gb(experten),
             gb(plan.speicher.ram_frei)
         ));
     }
@@ -422,6 +549,8 @@ pub fn eignung(a: &Analyse, speicher: &Speicher) -> (Eignung, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyse::tests::zusatz;
+    use crate::analyse::{Gewichte, Zusatzmodell};
 
     #[test]
     fn eignung_vor_dem_laden() {
@@ -499,7 +628,7 @@ mod tests {
         let a = Analyse { mmproj_mib: 800.0, hat_mtp: true, ..analyse() };
         let p = Profil { modus: "cpu".into(), bild_ort: "gpu".into(), ..Default::default() };
         let plan = planen(&Modell::default(), &a, &p, None, &s);
-        assert_eq!((plan.modus, plan.gpu_bedarf(), plan.bild_gpu, plan.mtp_an), (Modus::Cpu, 0.0, false, false));
+        assert_eq!((plan.modus, plan.gpu_bedarf(), plan.bild_gpu, plan.vorhersage), (Modus::Cpu, 0.0, false, Vorhersage::Aus));
         assert!(plan.ram_bedarf() > 20_300.0 && plan.ampel() != Ampel::Rot);
         // hier rechnet der Prozessor mit den Experten, sie muessen wirklich in den RAM passen
         let wenig = planen(&Modell::default(), &a, &p, None, &Speicher { ram_frei: 8_000.0, ..s });
@@ -575,7 +704,117 @@ mod tests {
     fn protokoll_trennt_kv_und_zustand() {
         let t = "load_tensors: CUDA0 model buffer size = 19000.00 MiB\nx: CUDA0 KV buffer size = 748.00 MiB\n\
                  y: CUDA0 RS buffer size = 164.00 MiB\nz: CUDA0 compute buffer size = 674.50 MiB\nCPU KV buffer size = 9.00 MiB";
-        assert_eq!(protokoll_auswerten(t), Some(Puffer { modell: 19000.0, kv: 748.0, rs: 164.0, rechen: 674.5 }));
+        let puffer = Puffer { modell: 19000.0, kv: 748.0, rs: 164.0, rechen: 674.5 };
+        assert_eq!(protokoll_auswerten(t), Some(puffer));
         assert_eq!(protokoll_auswerten("nichts"), None);
+        // eine Vorhersage nennt ihren eigenen Rechenpuffer, sie teilt ihn aber mit dem Modell
+        let mehr = format!("{t}\nz: CUDA0 compute buffer size = 426.50 MiB\nz: CUDA0 compute buffer size = 674.50 MiB");
+        assert_eq!(protokoll_auswerten(&mehr), Some(puffer));
+        let zwei_karten = format!("{t}\nz: CUDA1 compute buffer size = 300.00 MiB");
+        assert_eq!(protokoll_auswerten(&zwei_karten), Some(Puffer { rechen: 974.5, ..puffer }));
+    }
+
+    /// Qwen4 mit beiden Vorhersagen: MTP im Modell, DFlash2 daneben
+    fn mit_vorhersagen() -> Analyse {
+        Analyse {
+            hat_mtp: true,
+            mtp: Gewichte { dicht: 38.0, experten: 528.0, engram: 0.0 },
+            mtp_kv_kib: 2.0,
+            dflash: Some(zusatz()),
+            ..analyse()
+        }
+    }
+
+    fn profil(mtp: &str) -> Profil {
+        Profil { kontext: 65_536, mtp: mtp.into(), ..Default::default() }
+    }
+
+    fn frei(gpu_frei: f64) -> Speicher {
+        Speicher { gpu_frei, gpu_gesamt: 24_576.0, ram_frei: 25_000.0, ram_gesamt: 32_700.0, ..Default::default() }
+    }
+
+    #[test]
+    fn womit_vorhergesagt_wird() {
+        let alles = mit_vorhersagen();
+        let veraltet = Analyse { dflash: Some(Zusatzmodell { veraltet: true, ..zusatz() }), ..alles.clone() };
+        let nur_mtp = Analyse { dflash: None, ..alles.clone() };
+        let nichts = Analyse { hat_mtp: false, ..nur_mtp.clone() };
+        let art = |a: &Analyse, mtp: &str| Vorhersage::gewuenscht(a, &profil(mtp));
+        assert_eq!(art(&alles, "auto"), (Vorhersage::Dflash, false), "die Datei liegt nicht umsonst da");
+        assert_eq!(art(&veraltet, "auto"), (Vorhersage::Mtp, false), "eine schlechte Datei nicht von selbst nehmen");
+        assert_eq!(art(&veraltet, "dflash"), (Vorhersage::Dflash, true));
+        assert_eq!(art(&alles, "an"), (Vorhersage::Mtp, true));
+        assert_eq!(art(&alles, "aus"), (Vorhersage::Aus, true));
+        assert_eq!(art(&nur_mtp, "dflash"), (Vorhersage::Mtp, false), "Datei weg: wie auto");
+        assert_eq!(art(&nichts, "an"), (Vorhersage::Aus, false));
+
+        let hinweise = |a: &Analyse, mtp: &str| planen(&Modell::default(), a, &profil(mtp), None, &frei(23_000.0)).hinweise.join(" ");
+        assert_eq!(hinweise(&alles, "dflash"), "");
+        assert!(hinweise(&nur_mtp, "dflash").contains("keine passende") && hinweise(&veraltet, "dflash").contains("ältere Fassung"));
+        assert_eq!(hinweise(&veraltet, "auto") + &hinweise(&nur_mtp, "auto"), "");
+    }
+
+    /// Die Zahlen sind an Qwen4 gemessen: 20.263 MiB ohne, 21.040 mit MTP und 20.744 mit DFlash2
+    #[test]
+    fn messung_gilt_auch_fuer_eine_andere_vorhersage() {
+        let a = mit_vorhersagen();
+        let gemessen = |vorhersage, gpu_gesamt_mib| {
+            let kv_mib = if vorhersage == Some(Vorhersage::Mtp) { 1_010.0 } else { 865.0 };
+            Messung { kv_mib, rs_mib: Some(68.0), gpu_modell_mib: 19_000.0, gpu_gesamt_mib, vorhersage, ..alt() }
+        };
+        let bedarf = |m: &Messung, mtp: &str| planen(&Modell::default(), &a, &profil(mtp), Some(m), &frei(23_000.0)).gpu_bedarf();
+        let echt = [("aus", Vorhersage::Aus, 20_263.0), ("an", Vorhersage::Mtp, 21_040.0), ("dflash", Vorhersage::Dflash, 20_744.0)];
+        for (_, art, gesamt) in echt {
+            for (mtp, _, erwartet) in echt {
+                let b = bedarf(&gemessen(Some(art), gesamt), mtp);
+                assert!((b - erwartet).abs() < 80.0, "gemessen mit {art:?}, geplant mit {mtp}: {b:.0} statt {erwartet:.0}");
+            }
+        }
+        // eine alte Messung nennt die Art nicht: dann war es MTP, ausser das Profil will gar keine
+        let alte = Messung { kv_mib: 1_010.0, ..gemessen(None, 21_040.0) };
+        assert!((bedarf(&alte, "an") - 21_040.0).abs() < 1.0);
+        assert!((bedarf(&alte, "dflash") - 20_744.0).abs() < 80.0);
+        assert!((bedarf(&Messung { gpu_gesamt_mib: 20_263.0, ..gemessen(None, 0.0) }, "aus") - 20_263.0).abs() < 1.0);
+    }
+
+    /// Gemessen an Qwen4 mit DFlash2: 20.744 MiB ohne Bildteil, mit ihm 1.126 mehr
+    #[test]
+    fn bildteil_zaehlt_nach_einer_messung_nicht_doppelt() {
+        let a = Analyse { mmproj_mib: 861.0, ..mit_vorhersagen() };
+        let plan =
+            |ohne_bild, m: &Messung| planen(&Modell::default(), &a, &Profil { ohne_bild, ..profil("dflash") }, Some(m), &frei(23_000.0));
+        let puffer = Puffer { modell: 19_056.0, kv: 861.0, rs: 71.0, rechen: 402.0 };
+        let ohne = Messung::neu(&profil("dflash"), puffer, 20_744.0, Vorhersage::Dflash, 0.0);
+        let mit = Messung::neu(&profil("dflash"), puffer, 21_870.0, Vorhersage::Dflash, plan(false, &ohne).bild_gpu_mib());
+        for m in [&ohne, &mit] {
+            assert!((plan(true, m).gpu_bedarf() - 20_744.0).abs() < 1.0);
+            assert!((plan(false, m).gpu_bedarf() - 21_870.0).abs() < 1.0);
+        }
+        // volle Karte: der Zuwachs ist kleiner, als die Puffer zusammen gross sind
+        let voll = Messung::neu(&profil("dflash"), puffer, 20_900.0, Vorhersage::Dflash, 1_126.0);
+        assert_eq!(voll.gpu_gesamt_mib, 21_766.0);
+    }
+
+    #[test]
+    fn auto_verzichtet_eher_auf_die_vorhersage_als_auf_die_gpu() {
+        let a = mit_vorhersagen();
+        let plan = |mtp: &str, gpu_frei| planen(&Modell::default(), &a, &profil(mtp), None, &frei(gpu_frei));
+        let (ohne, mit) = (plan("aus", 24_000.0).gpu_bedarf(), plan("auto", 24_000.0).gpu_bedarf());
+        assert!((mit - ohne - 510.0).abs() < 20.0, "{ohne} {mit}");
+        let knapp = plan("auto", (ohne + mit) / 2.0);
+        assert_eq!((knapp.modus, knapp.vorhersage), (Modus::Gpu, Vorhersage::Aus));
+        let zu_wenig = plan("auto", ohne - 100.0);
+        assert_eq!((zu_wenig.modus, zu_wenig.vorhersage), (Modus::Cache, Vorhersage::Aus));
+        // selbst gewaehlt bleibt sie, auch neben dem Experten-Cache
+        let gewaehlt = plan("dflash", (ohne + mit) / 2.0);
+        assert_eq!((gewaehlt.modus, gewaehlt.vorhersage), (Modus::Cache, Vorhersage::Dflash));
+
+        // der genannte Kontext passt auch mit fest gewaehlter Vorhersage; MTP hat einen eigenen KV-Cache
+        for mtp in ["auto", "an", "dflash"] {
+            let k = plan(mtp, 21_500.0).kontext_gpu;
+            let modus = |kontext| planen(&Modell::default(), &a, &Profil { kontext, ..profil(mtp) }, None, &frei(21_500.0)).modus;
+            assert!(k >= 8192, "{mtp}: {k}");
+            assert_eq!((modus(k), modus(k + 2048)), (Modus::Gpu, Modus::Cache), "{mtp}: {k}");
+        }
     }
 }

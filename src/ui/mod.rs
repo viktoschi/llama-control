@@ -248,13 +248,17 @@ impl App {
         self.melden("Modelle, Analysen und Messwerte neu eingelesen; LiteLLM-Liste wird erneuert");
     }
 
-    /// Alle paar Sekunden: Sind die Modelldateien noch da? Verschobene bekommen ihren neuen Platz.
+    /// Alle paar Sekunden: Liegt neben dem Modell etwas Neues, und sind die Modelldateien noch da? Verschobene bekommen
+    /// ihren neuen Platz.
     fn dateien_pruefen(&mut self) {
         if self.fehlend_zeit.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
             return;
         }
         self.fehlend_zeit = Some(Instant::now());
         hilfsmodelle_pruefen();
+        if let Some(m) = self.daten.modelle.get(self.gewaehlt) {
+            self.analysen.beilagen_pruefen(m);
+        }
         let fehlend = fehlende(&self.daten.modelle);
         if fehlend == self.fehlend {
             return;

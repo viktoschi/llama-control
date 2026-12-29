@@ -8,6 +8,7 @@ use crate::{system, threads};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Default)]
 pub struct Analyse {
@@ -26,8 +27,14 @@ pub struct Analyse {
     /// Bildteil (mmproj)
     pub mmproj_mib: f64,
     pub hat_mtp: bool,
+    /// Gewichte des MTP-Teils, oben mitgezaehlt; geladen werden sie nur mit MTP
+    pub mtp: Gewichte,
+    /// sein KV-Cache: KiB je Token
+    pub mtp_kv_kib: f64,
+    /// Datei neben dem Modell, die ihm die naechsten Woerter vorschlaegt
+    pub dflash: Option<Zusatzmodell>,
     pub schichten: u32,
-    /// Schichten mit KV-Cache; die uebrigen sind rekurrent
+    /// Schichten mit KV-Cache, ohne den MTP-Teil; die uebrigen sind rekurrent
     pub attn_schichten: u32,
     pub kontext_max: u32,
     /// KV-Cache: geschaetzte KiB je Token bei q8_0
@@ -48,6 +55,7 @@ impl Analyse {
         let mut a = Analyse::aus_kopf(&g);
         a.mmproj_mib = modell.mmproj.as_ref().map_or(0.0, |m| speicher::von_datei(Path::new(m)));
         a.engramme = engramme_finden(modell, &a);
+        a.dflash = zusatz_finden(modell, &g);
         Ok(a)
     }
 
@@ -65,13 +73,20 @@ impl Analyse {
             empfehlung: empfehlung(g),
             ..Analyse::default()
         };
+        // der MTP-Teil sind die letzten Schichten
+        let mtp_ab = a.schichten.saturating_sub(ganz("nextn_predict_layers"));
         a.gewichte_setzen(Gewichte::zaehlen(&g.tensoren));
+        a.mtp = Gewichte::zaehlen(g.tensoren.iter().filter(|t| t.schicht().is_some_and(|n| n >= mtp_ab)));
         a.typen_bestimmen(g);
-        a.kv_schaetzen(g);
+        a.kv_schaetzen(g, mtp_ab);
         a
     }
 
+    /// Dasselbe Modell in einer anderen Quantisierung: Der MTP-Teil waechst mit
     pub fn gewichte_setzen(&mut self, g: Gewichte) {
+        let mal = |neu: f64, alt: f64| if alt > 0.0 { neu / alt } else { 1.0 };
+        self.mtp.dicht *= mal(g.dicht, self.dicht_mib);
+        self.mtp.experten *= mal(g.experten, self.experten_mib);
         (self.dicht_mib, self.experten_mib, self.ple_mib) = (g.dicht, g.experten, g.engram);
     }
 
@@ -98,18 +113,16 @@ impl Analyse {
         }
     }
 
-    /// KV-Cache je Token: Koepfe mal Laenge von Schluessel und Wert, ueber alle Schichten mit Attention
-    fn kv_schaetzen(&mut self, g: &Gguf) {
+    /// KV-Cache je Token: Koepfe mal Laenge von Schluessel und Wert, ueber alle Schichten mit Attention.
+    /// Die Schichten ab `mtp_ab` gehoeren zum MTP-Teil, der seinen eigenen hat.
+    fn kv_schaetzen(&mut self, g: &Gguf, mtp_ab: u32) {
         let zahl = |name: &str| g.arch_zahl(name);
-        let mut attn: BTreeSet<u32> = g
-            .tensoren
-            .iter()
-            .filter(|t| t.name.ends_with(".attn_k.weight"))
-            .filter_map(|t| t.name.split('.').nth(1)?.parse().ok())
-            .collect();
+        let mut attn: BTreeSet<u32> =
+            g.tensoren.iter().filter(|t| t.name.ends_with(".attn_k.weight")).filter_map(Tensor::schicht).collect();
         if attn.is_empty() {
             attn = (0..self.schichten).collect();
         }
+        let mtp = attn.split_off(&mtp_ab);
         self.attn_schichten = attn.len() as u32;
 
         let koepfe = zahl("attention.head_count").unwrap_or(1.0).max(1.0);
@@ -135,6 +148,7 @@ impl Analyse {
         }
         self.kv_kib_q8 = global / 1024.0;
         self.kv_swa_kib_q8 = lokal / 1024.0;
+        self.mtp_kv_kib = mtp.len() as f64 * kv_koepfe * (k + v) * 34.0 / 32.0 / 1024.0 * F16_ZU_Q8;
     }
 
     /// Sliding Window: Muster je Schicht (1 = lokal) oder bei Gemma 3 fest 5 lokal : 1 global
@@ -149,6 +163,9 @@ impl Analyse {
     }
 }
 
+/// Vorhersagen legen ihren KV-Cache in f16 an: 64 statt 34 Byte je 32 Werte
+const F16_ZU_Q8: f64 = 64.0 / 34.0;
+
 /// Wie schwer die Teile eines Modells sind (MiB)
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Gewichte {
@@ -160,7 +177,7 @@ pub struct Gewichte {
 }
 
 impl Gewichte {
-    pub fn zaehlen(tensoren: &[Tensor]) -> Gewichte {
+    pub fn zaehlen<'a>(tensoren: impl IntoIterator<Item = &'a Tensor>) -> Gewichte {
         let mut g = Gewichte::default();
         for t in tensoren {
             let teil = if t.ist_engram() {
@@ -235,15 +252,28 @@ impl EngramFassung {
     }
 }
 
+/// Dateien im Ordner des Modells und in diesem Unterordner
+fn daneben(modell: &Modell, unterordner: &str) -> impl Iterator<Item = PathBuf> + use<> {
+    let ordner = Path::new(&modell.datei).parent().unwrap_or(Path::new("."));
+    [ordner.to_path_buf(), ordner.join(unterordner)].into_iter().flat_map(|o| system::dateien_in(&o))
+}
+
+/// Zusatzdateien neben einem Modell mit Groesse und Zeit. Aendert sich daran etwas, stimmt seine Analyse nicht mehr.
+pub type Beilagen = Vec<(PathBuf, u64, Option<SystemTime>)>;
+
+pub fn beilagen(modell: &Modell) -> Beilagen {
+    let engram = daneben(modell, "engram").filter(|p| heisst_engram(p));
+    let dateien = engram.chain(daneben(modell, "dflash").filter(|p| heisst_dflash(p)));
+    dateien.filter_map(|p| p.metadata().ok().map(|m| (p, m.len(), m.modified().ok()))).collect()
+}
+
 /// Die eingebaute Tabelle und Dateien im Modellordner, in `engram` darunter und aus modelle.json
 fn engramme_finden(modell: &Modell, a: &Analyse) -> Vec<EngramFassung> {
     let mut liste = Vec::new();
     if a.ple_mib > 0.0 {
         liste.push(EngramFassung { schluessel: "eingebaut".into(), typ: a.ple_typ.clone(), mib: a.ple_mib, pfad: None });
     }
-    let ordner = Path::new(&modell.datei).parent().unwrap_or(Path::new("."));
-    let mut kandidaten: Vec<PathBuf> =
-        [ordner.to_path_buf(), ordner.join("engram")].iter().flat_map(|o| system::dateien_in(o)).filter(|p| heisst_engram(p)).collect();
+    let mut kandidaten: Vec<PathBuf> = daneben(modell, "engram").filter(|p| heisst_engram(p)).collect();
     for p in modell.engram_dateien.iter().map(PathBuf::from) {
         if p.exists() && !kandidaten.contains(&p) {
             kandidaten.push(p);
@@ -276,6 +306,65 @@ pub fn engram_waehlen<'a>(liste: &'a [EngramFassung], wunsch: &str) -> Option<&'
         return liste.iter().max_by(|a, b| a.mib.total_cmp(&b.mib));
     }
     liste.iter().find(|f| f.schluessel == wunsch).or(liste.first())
+}
+
+// ---------------------------------------------------------------- Zusatzmodell
+
+/// So viele Token liest das Zusatzmodell auf einmal. Mehr macht es nicht schneller, kostet aber Grafikspeicher
+/// (1024 statt 256 bei Qwen4: ein halbes GB).
+pub const ZUSATZ_UBATCH: u32 = 256;
+
+/// Kleines Modell in einer eigenen Datei, das dem grossen die naechsten Woerter vorschlaegt (DFlash)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Zusatzmodell {
+    pub pfad: PathBuf,
+    pub name: &'static str,
+    /// mehr Woerter auf einmal kann es nicht vorschlagen
+    pub hoechstens: u32,
+    pub mib: f64,
+    /// KV-Cache: fester Anteil in MiB und KiB je Token
+    pub kv_mib: f64,
+    pub kv_kib: f64,
+    /// eine Fassung, die oft falsch raet
+    pub veraltet: bool,
+}
+
+impl Zusatzmodell {
+    /// None, wenn es zu einem anderen Modell gehoert: Mit fremder Breite oder fremdem Vokabular startet llama-server nicht
+    fn lesen(pfad: PathBuf, ziel: &Gguf) -> Option<Zusatzmodell> {
+        let g = Gguf::einzeln(&pfad).ok()?;
+        // bei diesen Schichten liest es mit
+        let Some(Wert::Liste(schichten)) = g.arch_wert("target_layers") else { return None };
+        let passt = g.architektur() == "dflash"
+            && g.arch_zahl("embedding_length") == ziel.arch_zahl("embedding_length")
+            && schichten.iter().all(|s| s.zahl() < ziel.arch_zahl("block_count"))
+            && g.token_anzahl().abs_diff(ziel.token_anzahl()) <= 128;
+        passt.then(|| {
+            let a = Analyse::aus_kopf(&g);
+            Zusatzmodell {
+                pfad,
+                name: if g.arch_wert("selector_rank").is_some() { "DFlash2" } else { "DFlash" },
+                hoechstens: (g.arch_zahl("block_size").unwrap_or(16.0) as u32).saturating_sub(1).max(1),
+                mib: a.gewichte_mib(),
+                kv_mib: a.kv_swa_kib_q8 * F16_ZU_Q8 * (a.fenster + ZUSATZ_UBATCH) as f64 / 1024.0,
+                kv_kib: a.kv_kib_q8 * F16_ZU_Q8,
+                // Fuer Qwen4 muss die Datei sagen, an welcher Stelle sie mitliest. Vor Mitte Dezember 2026 umgewandelten
+                // fehlt das (llama.cpp #33695): Dann stimmt nur jedes dritte Wort, und MTP ist schneller.
+                veraltet: ziel.architektur() == "qwen4exp" && g.arch_wert("target_feature_tap").is_none(),
+            }
+        })
+    }
+}
+
+/// Sucht im Modellordner und in `dflash` darunter; von mehreren gilt die genaueste, eine veraltete nur zur Not
+fn zusatz_finden(modell: &Modell, ziel: &Gguf) -> Option<Zusatzmodell> {
+    let gefunden = daneben(modell, "dflash").filter(|p| heisst_dflash(p)).filter_map(|p| Zusatzmodell::lesen(p, ziel));
+    gefunden.max_by(|a, b| b.veraltet.cmp(&a.veraltet).then(a.mib.total_cmp(&b.mib)))
+}
+
+fn heisst_dflash(pfad: &Path) -> bool {
+    let name = system::name_klein(pfad);
+    name.contains("dflash") && name.ends_with(".gguf")
 }
 
 // ---------------------------------------------------------------- Faehigkeiten
@@ -325,8 +414,60 @@ pub fn faehigkeiten_vergessen() {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::gguf::tests::{beispiel, dflash};
+
+    /// DFlash2 fuer Qwen4 in Q8_0
+    pub fn zusatz() -> Zusatzmodell {
+        Zusatzmodell { pfad: "dflash2.gguf".into(), name: "DFlash2", hoechstens: 7, mib: 400.7, kv_mib: 11.0, kv_kib: 0.0, veraltet: false }
+    }
+
+    #[test]
+    fn zusatzmodell_neben_dem_modell() {
+        let ordner = std::env::temp_dir().join(format!("llama_control_zusatz_{}", std::process::id()));
+        std::fs::create_dir_all(ordner.join("dflash")).unwrap();
+        let datei = |name: &str| ordner.join(name);
+        std::fs::write(datei("modell.gguf"), beispiel()).unwrap();
+        let modell = Modell { datei: datei("modell.gguf").to_string_lossy().into(), ..Default::default() };
+        let gefunden = || Analyse::lesen(&modell).unwrap().dflash;
+        assert_eq!(gefunden(), None);
+
+        // falsche Breite, falsches Vokabular, zu viele Schichten: gehoert zu einem anderen Modell
+        for (i, fremd) in [dflash(2048, 300, 1), dflash(4096, 900, 1), dflash(4096, 300, 2)].into_iter().enumerate() {
+            std::fs::write(datei(&format!("DFlash-fremd-{i}.gguf")), fremd).unwrap();
+        }
+        std::fs::write(datei("passt.gguf"), dflash(4096, 300, 1)).unwrap();
+        std::fs::write(datei("dflash.gguf.original"), dflash(4096, 300, 1)).unwrap();
+        assert_eq!(gefunden(), None, "der Name muss es sagen");
+
+        let pfad = datei("dflash").join("abc-DFlash2-Q8_0.gguf");
+        std::fs::write(&pfad, dflash(4096, 300, 1)).unwrap();
+        let z = gefunden().unwrap();
+        assert_eq!((z.pfad, z.name, z.hoechstens, z.veraltet), (pfad, "DFlash2", 7, false));
+        assert!(z.mib > 0.0 && z.kv_kib > 0.0);
+        std::fs::remove_dir_all(&ordner).unwrap();
+    }
+
+    #[test]
+    fn mtp_teil_getrennt_gezaehlt() {
+        let mut g = Gguf::default();
+        g.meta.insert("general.architecture".into(), Wert::Text("abc".into()));
+        let zahlen = [("block_count", 3.0), ("nextn_predict_layers", 1.0), ("attention.head_count", 4.0), ("attention.head_count_kv", 2.0)];
+        for (name, wert) in zahlen.into_iter().chain([("attention.key_length", 256.0)]) {
+            g.meta.insert(format!("abc.{name}"), Wert::Zahl(wert));
+        }
+        let t = |name: &str, mib: u64| Tensor { name: name.into(), typ: 0, bytes: mib << 20 };
+        g.tensoren =
+            [0, 2].iter().flat_map(|n| [t(&format!("blk.{n}.attn_k.weight"), 10), t(&format!("blk.{n}.ffn_up_exps.weight"), 30)]).collect();
+        let mut a = Analyse::aus_kopf(&g);
+        assert_eq!((a.dicht_mib, a.experten_mib, a.attn_schichten), (20.0, 60.0, 1));
+        assert_eq!(a.mtp, Gewichte { dicht: 10.0, experten: 30.0, engram: 0.0 });
+        // je Schicht 2 Koepfe mal 256 Schluessel und 256 Werte: in q8_0 34 Byte je 32 Werte, in f16 zwei je Wert
+        assert_eq!((a.kv_kib_q8, a.mtp_kv_kib), (1.0625, 2.0));
+        a.gewichte_setzen(Gewichte { dicht: 40.0, experten: 90.0, engram: 0.0 });
+        assert_eq!(a.mtp, Gewichte { dicht: 20.0, experten: 45.0, engram: 0.0 }, "waechst mit");
+    }
 
     #[test]
     fn engram_wahl() {
