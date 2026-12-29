@@ -209,7 +209,7 @@ impl Dienste {
                 rechts(ui, |ui| {
                     if symbolknopf(ui, true, symbol::NEU_LADEN, "Versionen neu abrufen").clicked() {
                         let h = self.litellm.clone();
-                        std::thread::spawn(move || h.versionen_holen());
+                        threads::im_hintergrund(move || h.versionen_holen());
                     }
                 });
             });

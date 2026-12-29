@@ -93,7 +93,7 @@ impl Selbst {
                 }
                 if symbolknopf(ui, frei, symbol::NEU_LADEN, "Jetzt nach neuer Version sehen").clicked() {
                     let h = self.clone();
-                    std::thread::spawn(move || h.pruefen());
+                    threads::im_hintergrund(move || h.pruefen());
                 }
             });
             vorgang_zeile(ui, &self.vorgang);

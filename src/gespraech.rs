@@ -1,7 +1,7 @@
 //! Gespraech mit dem Sprachmodell ueber die Weiche, ohne Oberflaeche. Die Antwort kommt Stueck fuer Stueck an; gezeichnet
 //! wird sie vom Schnellchat.
 
-use crate::threads::sperren;
+use crate::threads::{self, sperren};
 use crate::{analyse, felder, konfig, netz};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
@@ -67,7 +67,7 @@ impl Gespraech {
             "messages": s.verlauf.iter().map(nachricht).collect::<Vec<_>>(),
         });
         let (g, runde) = (self.clone(), s.runde);
-        std::thread::spawn(move || {
+        threads::im_hintergrund(move || {
             let ergebnis = g.antwort_lesen(runde, &anfrage);
             g.aendern(runde, |s| {
                 s.beenden();

@@ -14,7 +14,7 @@ use crate::hilfsmodelle::{self, Aufgabe};
 use crate::kern::{Art, Befehl, Geteilt, Steuerung};
 use crate::konfig::Modell;
 use crate::speicher::{self, Speicher};
-use crate::threads::sperren;
+use crate::threads::{self, sperren};
 use crate::{analyse, anpassung, felder, konfig, litellm, netz, nutzung, startbefehl, system, zeit};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -204,9 +204,8 @@ pub fn starten(port: u16, z: Geteilt, kern: Steuerung) -> Result<(), String> {
     let zr = z.clone();
     netz::server("weiche", port, move |anfrage| {
         let (z, kern) = (z.clone(), kern.clone());
-        // jede Anfrage eigener Thread: Antworten koennen minutenlang streamen
-        let thread = std::thread::Builder::new().name("weiche-anfrage".into());
-        let _ = thread.spawn(move || behandeln(anfrage, &z, &kern));
+        // nicht hier: Antworten koennen minutenlang streamen
+        threads::im_hintergrund(move || behandeln(anfrage, &z, &kern));
     })?;
     std::thread::spawn(move || {
         loop {

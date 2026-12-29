@@ -4,7 +4,7 @@
 use crate::kern::{Art, Befehl, Geteilt, Steuerung};
 use crate::pakete::{self, Paket, Release};
 use crate::vorgang::Vorgang;
-use crate::{comfy, konfig, litellm, system};
+use crate::{comfy, konfig, litellm, system, threads};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -127,11 +127,11 @@ impl Wieder {
         }
         if self.litellm {
             let z = z.clone();
-            std::thread::spawn(move || litellm::neu_starten(&z));
+            threads::im_hintergrund(move || litellm::neu_starten(&z));
         }
         if self.comfy {
             let z = z.clone();
-            std::thread::spawn(move || {
+            threads::im_hintergrund(move || {
                 if let Err(e) = comfy::sicherstellen(&comfy::einstellungen_laden(), &z) {
                     z.log(e, Art::Warn);
                 }

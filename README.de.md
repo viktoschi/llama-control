@@ -221,7 +221,9 @@ Nur im Debug-Build (`target\debug\LlamaControl.exe`):
 ## Dateien
 
 Alles unter `src\`. Fenster, Infobereich, Kern, Weiche und Steuer-API laufen je in eigenen Threads und sprechen über `kern`
-miteinander: `Geteilt` ist der Zustand zum Lesen, `Steuerung` nimmt Befehle an.
+miteinander: `Geteilt` ist der Zustand zum Lesen, `Steuerung` nimmt Befehle an. Kurze Arbeiten übernimmt
+`threads::im_hintergrund` mit wartenden Threads statt mit immer neuen: Für jeden neuen behält der OpenGL-Treiber von NVIDIA
+rund 70 KB bis zum Programmende.
 
 **Programm**
 

@@ -1,12 +1,36 @@
 //! Kleine Helfer fuer Threads und Werte, die sich mehrere teilen.
 
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 /// Sperrt den Wert auch dann, wenn ein anderer Thread mitten in der Arbeit daran abgestuerzt ist
 pub fn sperren<T>(wert: &Mutex<T>) -> MutexGuard<'_, T> {
     wert.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+type Arbeit = Box<dyn FnOnce() + Send>;
+
+/// Threads, die gerade nichts zu tun haben
+static WARTENDE: Mutex<Vec<Sender<Arbeit>>> = Mutex::new(Vec::new());
+
+/// Erledigt etwas im Hintergrund, moeglichst in einem Thread, der schon da ist. Ein neuer ist teuer: Sobald das Fenster
+/// einmal gezeichnet hat, behaelt der OpenGL-Treiber von NVIDIA fuer jeden rund 70 KB bis zum Programmende (gemessen mit
+/// 610.88). Bei den paar Anfragen, die der Kern alle zwei Sekunden stellt, waren das 500 MB in der Stunde.
+pub fn im_hintergrund<T>(arbeit: impl FnOnce() -> T + Send + 'static) {
+    let mut arbeit: Arbeit = Box::new(move || drop(arbeit()));
+    if let Some(wartender) = sperren(&WARTENDE).pop() {
+        let Err(zurueck) = wartender.send(arbeit) else { return };
+        arbeit = zurueck.0;
+    }
+    let (tx, rx) = channel();
+    let _ = tx.send(arbeit);
+    let _ = std::thread::Builder::new().name("hintergrund".into()).spawn(move || {
+        for arbeit in &rx {
+            arbeit();
+            sperren(&WARTENDE).push(tx.clone());
+        }
+    });
 }
 
 /// Eine Frage, deren Antwort im Hintergrund geholt wird, damit das Fenster nicht stockt. Eine neue ersetzt die alte.
@@ -22,7 +46,7 @@ pub enum Abfrage<T> {
 impl<T: Send + 'static> Abfrage<T> {
     pub fn starten(frage: impl FnOnce() -> Result<T, String> + Send + 'static) -> Abfrage<T> {
         let (tx, rx) = channel();
-        std::thread::spawn(move || tx.send(frage()));
+        im_hintergrund(move || tx.send(frage()));
         Abfrage::Laeuft(rx)
     }
 
@@ -79,6 +103,20 @@ mod tests {
         };
         assert!(matches!(warten(Abfrage::starten(|| Ok(7))), Abfrage::Fertig(Ok(7))));
         assert!(matches!(warten(Abfrage::starten(|| panic!("Test"))), Abfrage::Fertig(Err(_))));
+    }
+
+    #[test]
+    fn threads_werden_wieder_benutzt() {
+        let (tx, rx) = channel();
+        let threads: std::collections::HashSet<_> = (0..200)
+            .map(|_| {
+                let tx = tx.clone();
+                im_hintergrund(move || tx.send(std::thread::current().id()));
+                rx.recv().unwrap()
+            })
+            .collect();
+        // einer meldet sich erst kurz nach der Antwort wieder frei, daher sind es ein paar
+        assert!(threads.len() < 50, "{} Threads fuer 200 kurze Arbeiten", threads.len());
     }
 
     #[test]

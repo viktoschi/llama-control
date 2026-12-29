@@ -101,7 +101,7 @@ impl LlamaCpp {
     /// Ein anderer Ordner gilt: feststellen, was dort liegt
     pub fn ordner_gewaehlt(&self) {
         let h = self.clone();
-        std::thread::spawn(move || {
+        threads::im_hintergrund(move || {
             h.lokal_lesen();
             // welche Pakete noetig sind, haengt vom Ordner ab
             h.pruefen();
@@ -244,7 +244,7 @@ impl LlamaCpp {
                 }
                 if symbolknopf(ui, frei, symbol::NEU_LADEN, "Jetzt nach neuer Version sehen").clicked() {
                     let h = self.clone();
-                    std::thread::spawn(move || h.pruefen());
+                    threads::im_hintergrund(move || h.pruefen());
                 }
             });
             if ordnerzeile(ui, "Ordner", &konfig::llama_ordner(), frei && self.ordner.frei()) {

@@ -4,7 +4,7 @@ use super::elemente::*;
 use super::liste::{Eintrag, eintrag};
 use super::{App, Seite};
 use crate::hilfsmodelle::{self, Aufgabe, Hilfsmodell};
-use crate::speicher;
+use crate::{speicher, threads};
 use eframe::egui;
 
 const EMBEDDING: &str = "Macht aus Text Zahlenreihen. Programme finden damit Stellen, die zu einer Frage passen, auch wenn andere Wörter \
@@ -68,12 +68,12 @@ impl App {
             if ton != Ton::Aus {
                 if knopf(ui, true, Some(symbol::STOPP), "Stopp").clicked() {
                     let aufgabe = m.aufgabe;
-                    std::thread::spawn(move || hilfsmodelle::beenden(aufgabe));
+                    threads::im_hintergrund(move || hilfsmodelle::beenden(aufgabe));
                 }
             } else if hauptknopf(ui, true, symbol::START, "Starten").clicked() {
                 let (z, m) = (self.z.clone(), m.clone());
                 // was dabei schiefgeht, steht im Protokoll unten
-                std::thread::spawn(move || hilfsmodelle::sicherstellen(m.aufgabe, &m.id, &z));
+                threads::im_hintergrund(move || hilfsmodelle::sicherstellen(m.aufgabe, &m.id, &z));
             }
         });
         ui.label(erklaerung(m.aufgabe));

@@ -64,10 +64,10 @@ impl Vorgang {
         Some(r)
     }
 
-    /// Wie `ausfuehren`, aber in einem eigenen Thread
+    /// Wie `ausfuehren`, aber im Hintergrund
     pub fn starten(&self, text: &str, arbeit: impl FnOnce(&Vorgang) -> Ergebnis + Send + 'static) {
         let (v, text) = (self.clone(), text.to_string());
-        std::thread::spawn(move || v.ausfuehren(&text, arbeit));
+        threads::im_hintergrund(move || v.ausfuehren(&text, arbeit));
     }
 }
 

@@ -1,6 +1,6 @@
 //! Schreibt ins Protokoll, was sonst niemand bemerkt: wann der PC im Standby war, und wenn Llama Control selbst viel
-//! mehr Speicher reserviert als bisher. Letzteres macht der Grafiktreiber manchmal; mit der Uhrzeit und den Zeilen
-//! davor laesst sich der Ausloeser finden.
+//! mehr Speicher reserviert als bisher. Letzteres liegt meist am Grafiktreiber, etwa wenn staendig neue Threads starten
+//! (siehe `threads::im_hintergrund`); mit der Uhrzeit und den Zeilen davor laesst sich der Ausloeser finden.
 
 use crate::kern::Geteilt;
 use crate::protokoll::Art;

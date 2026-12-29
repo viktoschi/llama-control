@@ -2,6 +2,7 @@
 
 use crate::analyse::Analyse;
 use crate::konfig::Modell;
+use crate::threads;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -37,7 +38,7 @@ impl Analysen {
         }
         self.in_arbeit.push(m.id.clone());
         let (tx, m) = (self.tx.clone(), m.clone());
-        std::thread::spawn(move || {
+        threads::im_hintergrund(move || {
             let ergebnis = Analyse::lesen(&m);
             let _ = tx.send((m.id, ergebnis));
         });

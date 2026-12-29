@@ -9,7 +9,7 @@ use crate::kodierung::hex;
 use crate::konfig::{self, Empfehlung, Modell};
 use crate::pakete::Paket;
 use crate::speicher::{MIB, gb};
-use crate::threads::sperren;
+use crate::threads::{self, sperren};
 use crate::{netz, system};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -280,7 +280,7 @@ impl Download {
         self.halt.store(false, Ordering::Relaxed);
         self.lage(Lage::Laeuft(None));
         let d = self.clone();
-        std::thread::spawn(move || {
+        threads::im_hintergrund(move || {
             let _wach = Wach::halten();
             let arbeit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.alles_laden()));
             let ergebnis = arbeit.unwrap_or_else(|_| Err(Abbruch::Endgueltig("Unerwarteter Fehler, siehe Protokoll.".into())));

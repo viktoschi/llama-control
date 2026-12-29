@@ -46,7 +46,7 @@ use crate::konfig::{self, Einstellungen, Modell, ModellDatei, Profil};
 use crate::plan::{self, Messung, Plan};
 use crate::vergleich::Vergleich;
 use crate::vorgang::Ergebnis;
-use crate::{analyse, comfy, hilfsmodelle, litellm, tray};
+use crate::{analyse, comfy, hilfsmodelle, litellm, threads, tray};
 use eframe::egui;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
@@ -160,7 +160,7 @@ pub fn oeffnen(z: Geteilt, kern: Steuerung, fenster: Fenster, wuensche: Receiver
 /// Im Hintergrund neu suchen, wenn eines fehlt oder noch nie gesucht wurde
 fn hilfsmodelle_pruefen() {
     if hilfsmodelle::bekannte().is_none_or(|alle| alle.iter().any(|m| !m.datei.exists())) {
-        std::thread::spawn(hilfsmodelle::neu_suchen);
+        threads::im_hintergrund(hilfsmodelle::neu_suchen);
     }
 }
 
@@ -232,7 +232,7 @@ impl App {
     fn neu_einlesen(&mut self) {
         let id = self.modell().map(|m| m.id.clone());
         self.daten = konfig::modelle_laden();
-        std::thread::spawn(hilfsmodelle::neu_suchen);
+        threads::im_hintergrund(hilfsmodelle::neu_suchen);
         self.verschobene_nachziehen();
         self.analysen.alle_vergessen();
         self.messungen_lesen();

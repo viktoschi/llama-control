@@ -8,7 +8,7 @@ use super::{App, Seite};
 use crate::kern::{Art, Geteilt};
 use crate::konfig::{self, Modell, Profil};
 use crate::modelldownload::{Download, Lage};
-use crate::{hilfsmodelle, litellm, speicher, system};
+use crate::{hilfsmodelle, litellm, speicher, system, threads};
 use eframe::egui;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -39,7 +39,7 @@ impl App {
     /// Im Modellordner nach neuen GGUF-Dateien suchen; beim ersten Mal sind alle angehakt
     pub(super) fn modelle_suchen(&mut self) {
         self.modelldateien_suchen();
-        std::thread::spawn(hilfsmodelle::neu_suchen);
+        threads::im_hintergrund(hilfsmodelle::neu_suchen);
         let neue = konfig::bibliothek_durchsuchen(&self.daten.modelle);
         let erste = self.daten.modelle.is_empty();
         self.bibliothek.gefunden = neue.into_iter().map(|p| (p, erste)).collect();

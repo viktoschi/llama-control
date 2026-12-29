@@ -86,7 +86,7 @@ pub fn aktualisieren(z: &Geteilt) {
 /// Wie `aktualisieren`, ohne darauf zu warten
 pub fn aktualisieren_im_hintergrund(z: &Geteilt) {
     let z = z.clone();
-    std::thread::spawn(move || aktualisieren(&z));
+    threads::im_hintergrund(move || aktualisieren(&z));
 }
 
 /// Von Hand starten oder neu starten (auch ohne Aenderung)
@@ -122,7 +122,7 @@ fn starten(z: &Geteilt, erzwingen: bool) {
     let _sperre = sperre();
     if let Some(s) = starten_gesperrt(z, erzwingen) {
         let z = z.clone();
-        std::thread::spawn(move || abwarten(&z, &s));
+        threads::im_hintergrund(move || abwarten(&z, &s));
     }
 }
 

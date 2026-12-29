@@ -103,7 +103,7 @@ impl ComfyUi {
         if !e.prueft && e.zuletzt.is_none_or(|t| t.elapsed() >= Duration::from_secs(pause)) {
             e.prueft = true;
             let ziel = self.erreichbar.clone();
-            std::thread::spawn(move || {
+            threads::im_hintergrund(move || {
                 let ja = comfy::erreichbar(&comfy::einstellungen_laden().comfy_url);
                 if ja {
                     weiche::comfy_beobachten();
@@ -124,7 +124,7 @@ impl ComfyUi {
 
     fn stoppen(&self) {
         let stand = self.erreichbar.clone();
-        std::thread::spawn(move || {
+        threads::im_hintergrund(move || {
             comfy::stoppen();
             *sperren(&stand) = Default::default();
         });
@@ -219,7 +219,7 @@ impl Dienste {
                 rechts(ui, |ui| {
                     if symbolknopf(ui, true, symbol::NEU_LADEN, "Neu auf GitHub nachsehen").clicked() {
                         let h = self.comfy.clone();
-                        std::thread::spawn(move || h.neueste_holen());
+                        threads::im_hintergrund(move || h.neueste_holen());
                     }
                 });
             });
