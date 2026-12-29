@@ -1,121 +1,130 @@
-//! Neue GGUF-Dateien im Modellordner finden, anhaken und in die Liste aufnehmen.
+//! „Modelle hinzufügen“: Dateien aus dem Modellordner in die Liste nehmen und neue herunterladen (`suche`).
 
-use super::App;
+use super::dialoge::Dialog;
 use super::elemente::*;
 use super::ordner::Zweck;
-use crate::kern::Art;
-use crate::konfig::Modell;
-use crate::threads::sperren;
-use crate::{hilfsmodelle, konfig, litellm, speicher, startmodelle};
-use eframe::egui::{self, RichText};
+use super::suche::Suche;
+use super::{App, Seite};
+use crate::kern::{Art, Geteilt};
+use crate::konfig::{self, Modell, Profil};
+use crate::modelldownload::{Download, Lage};
+use crate::{hilfsmodelle, litellm, speicher, system};
+use eframe::egui;
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Stand der Seite
+pub struct Bibliothek {
+    /// Modelldateien im Modellordner, die nicht in der Liste stehen, und ob sie angehakt sind
+    gefunden: Vec<(PathBuf, bool)>,
+    pub suche: Suche,
+    pub download: Download,
+    /// id und Name des Modells, das eben fertig wurde
+    fertig: Option<(String, String)>,
+}
+
+impl Bibliothek {
+    pub fn neu(z: Geteilt) -> Bibliothek {
+        let download = Download::neu(z, konfig::daten_pfad("download.json"));
+        Bibliothek { gefunden: Vec::new(), suche: Suche::default(), download, fertig: None }
+    }
+}
 
 impl App {
+    pub(super) fn modelle_hinzufuegen(&mut self) {
+        self.modelle_suchen();
+        self.seite = Seite::Neue;
+    }
+
     /// Im Modellordner nach neuen GGUF-Dateien suchen; beim ersten Mal sind alle angehakt
     pub(super) fn modelle_suchen(&mut self) {
         self.modelldateien_suchen();
         std::thread::spawn(hilfsmodelle::neu_suchen);
         let neue = konfig::bibliothek_durchsuchen(&self.daten.modelle);
         let erste = self.daten.modelle.is_empty();
-        self.bibliothek = Some(neue.into_iter().map(|p| (p, erste)).collect());
+        self.bibliothek.gefunden = neue.into_iter().map(|p| (p, erste)).collect();
     }
 
-    /// Die Auswahl als Karte ueber der Modellansicht, solange sie offen ist
-    pub(super) fn neue_modelle_karte(&mut self, ui: &mut egui::Ui) {
-        if self.bibliothek.is_some() {
-            karte(ui, |ui| {
-                titel(ui, "Neue Modelle");
-                self.neue_modelle(ui);
-                self.startmodelle(ui);
-            });
-        }
-    }
-
-    /// Kleine Modelle zum Herunterladen, solange sie noch nicht in der Liste stehen
-    pub(super) fn startmodelle(&mut self, ui: &mut egui::Ui) {
-        let mut offen = startmodelle::ALLE.iter().enumerate().filter(|(_, m)| !m.in_der_liste(&self.daten.modelle)).peekable();
-        if offen.peek().is_none() {
-            return;
-        }
-        ui.add_space(8.0);
-        ui.label(fett("Kleine Modelle zum Loslegen"));
-        hinweis(ui, "Freiwillig und kostenlos. Beide sind sehr klein: prima zum Kennenlernen, aber lange nicht so klug wie große Modelle.");
-        for (nr, m) in offen {
-            ui.horizontal(|ui| {
-                let text = format!("{} ({})", m.name, m.groesse_gb());
-                if knopf(ui, self.startmodelle.frei(), Some(symbol::HERUNTERLADEN), &text).clicked() {
-                    let ziel = self.geladen.clone();
-                    self.startmodelle.starten(&format!("{} wird geladen …", m.name), move |v| {
-                        let pfad = m.holen(v)?;
-                        *sperren(&ziel) = Some((nr, pfad));
-                        Ok(format!("{} ist geladen und steht in der Liste.", m.name))
-                    });
+    /// Die Seite, solange sie statt des Modells zu sehen ist
+    pub(super) fn hinzufuegen_ansicht(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(36.0);
+            ui.heading("Modelle hinzufügen");
+            rechts(ui, |ui| {
+                if knopf(ui, true, None, "Schließen").clicked() {
+                    self.seite = Seite::Modell;
                 }
-                ui.add(egui::Label::new(RichText::new(m.erklaerung).small().weak()).wrap());
             });
-        }
-        vorgang_zeile(ui, &self.startmodelle);
+        });
+        egui::ScrollArea::vertical().id_salt("hinzufuegen").auto_shrink([false, false]).show(ui, |ui| {
+            self.modellquellen(ui);
+            ui.add_space(12.0);
+        });
     }
 
-    /// Ein fertig geladenes Startmodell in die Liste nehmen
-    pub(super) fn startmodell_aufnehmen(&mut self) {
-        let Some((nr, pfad)) = sperren(&self.geladen).take() else { return };
-        let m = &startmodelle::ALLE[nr];
-        if !m.in_der_liste(&self.daten.modelle) {
-            self.in_die_liste(vec![m.eintrag(&pfad, &self.daten.modelle)]);
-        }
-        // die Datei steht sonst noch als Fund zur Auswahl
-        if let Some(gefunden) = &mut self.bibliothek {
-            gefunden.retain(|(p, _)| *p != pfad);
-        }
+    /// Woher Modelle kommen: dieselben Abschnitte hier und bei der Einrichtung
+    pub(super) fn modellquellen(&mut self, ui: &mut egui::Ui) {
+        self.download_karte(ui);
+        self.im_ordner(ui);
+        self.im_netz(ui);
     }
 
-    /// Gefundene Dateien zum Anhaken, bis sie uebernommen oder verworfen sind
-    pub(super) fn neue_modelle(&mut self, ui: &mut egui::Ui) {
-        let Some(mut dateien) = self.bibliothek.take() else { return };
-        ui.add_space(4.0);
+    // ------------------------------------------------------------ Dateien auf diesem PC
+
+    fn im_ordner(&mut self, ui: &mut egui::Ui) {
         let ordner = konfig::modell_ordner();
-        if dateien.is_empty() {
-            hinweis(ui, format!("Keine neuen Sprachmodelle unter {}.", ordner.display()));
-            hilfsmodelle_hinweis(ui);
+        let mut gefunden = std::mem::take(&mut self.bibliothek.gefunden);
+        let anzahl = gefunden.iter().filter(|(_, an)| *an).count();
+        let mut uebernehmen = false;
+        let mut neu_suchen = false;
+        karte(ui, |ui| {
+            titel(ui, "Auf diesem PC");
             ui.horizontal(|ui| {
-                if knopf(ui, self.ordner.frei(), Some(symbol::ORDNER), "Anderer Ordner").clicked() {
+                pfadtext(ui, &ordner, 268.0);
+                if knopf(ui, self.ordner.frei(), Some(symbol::ORDNER), "Anderer Ordner …").clicked() {
                     self.ordner.oeffnen(Zweck::Modelle);
                 }
-                if !knopf(ui, true, None, "Schließen").clicked() {
-                    self.bibliothek = Some(dateien);
+                if symbolknopf(ui, true, symbol::ORDNER_OEFFNEN, "Ordner im Explorer öffnen").clicked() {
+                    system::im_explorer(&ordner);
                 }
+                neu_suchen = symbolknopf(ui, true, symbol::NEU_LADEN, "Ordner neu durchsuchen").clicked();
             });
-            return;
-        }
-        let anzahl = dateien.iter().filter(|(_, an)| *an).count();
-        hinweis(ui, format!("{} neue Dateien unter {}", dateien.len(), ordner.display()));
-        hilfsmodelle_hinweis(ui);
-        egui::ScrollArea::vertical().id_salt("neue_modelle").max_height(280.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            for (pfad, an) in &mut dateien {
+            if gefunden.is_empty() {
+                hinweis(ui, "Keine neuen Modelle in diesem Ordner.");
+            }
+            hilfsmodelle_hinweis(ui);
+            for (pfad, an) in &mut gefunden {
                 ui.horizontal(|ui| {
                     ui.checkbox(an, pfad.strip_prefix(&ordner).unwrap_or(pfad).display().to_string());
                     hinweis(ui, format!("{} GB", speicher::gb(speicher::von_datei(pfad))));
                 });
             }
-        });
-        ui.horizontal(|ui| {
-            if hauptknopf(ui, anzahl > 0, symbol::PLUS, &format!("{anzahl} übernehmen")).clicked() {
-                self.aufnehmen(dateien.into_iter().filter(|(_, an)| *an).map(|(pfad, _)| pfad));
-            } else if !knopf(ui, true, None, "Abbrechen").clicked() {
-                self.bibliothek = Some(dateien);
+            if !gefunden.is_empty() {
+                uebernehmen = hauptknopf(ui, anzahl > 0, symbol::PLUS, &format!("{anzahl} übernehmen")).clicked();
             }
         });
+        if uebernehmen {
+            let neue: Vec<PathBuf> = gefunden.extract_if(.., |(_, an)| *an).map(|(pfad, _)| pfad).collect();
+            self.aufnehmen(&neue);
+        }
+        self.bibliothek.gefunden = gefunden;
+        if neu_suchen {
+            self.modelle_suchen();
+        }
     }
 
-    fn aufnehmen(&mut self, dateien: impl Iterator<Item = PathBuf>) {
+    fn aufnehmen(&mut self, dateien: &[PathBuf]) {
+        let vorher = self.daten.modelle.len();
         let mut neue: Vec<Modell> = Vec::new();
         for pfad in dateien {
             let vorhandene = [&self.daten.modelle[..], &neue].concat();
-            neue.push(konfig::modell_aus_datei(&pfad, &vorhandene));
+            neue.push(konfig::modell_aus_datei(pfad, &vorhandene));
         }
         self.in_die_liste(neue);
+        // das erste neue gleich zeigen
+        if self.seite == Seite::Neue {
+            self.modell_waehlen(vorher);
+        }
     }
 
     fn in_die_liste(&mut self, neue: Vec<Modell>) {
@@ -130,6 +139,102 @@ impl App {
         }
         // LiteLLM soll die neuen Modelle auch anbieten
         litellm::aktualisieren_im_hintergrund(&self.z);
+    }
+
+    // ------------------------------------------------------------ Download
+
+    /// Ein fertig geladenes Modell in die Liste nehmen
+    pub(super) fn download_abholen(&mut self) {
+        let Some(auftrag) = self.bibliothek.download.abholen() else { return };
+        let pfad = auftrag.modell();
+        // die Datei steht sonst noch als Fund zur Auswahl
+        self.bibliothek.gefunden.retain(|(p, _)| *p != pfad);
+        let modell = match self.daten.modelle.iter().find(|m| pfad == *m.datei) {
+            Some(bekanntes) => bekanntes.clone(),
+            None => {
+                let m = auftrag.eintrag(&self.daten.modelle);
+                if auftrag.nur_cpu {
+                    let standard = konfig::profil_zuletzt(&m);
+                    let _ = konfig::profil_speichern(&m, &Profil { modus: "cpu".into(), ..standard });
+                }
+                self.in_die_liste(vec![m.clone()]);
+                m
+            }
+        };
+        self.melden(format!("{} ist geladen und steht in der Liste.", modell.anzeige()));
+        self.bibliothek.fertig = Some((modell.id.clone(), modell.anzeige().to_string()));
+    }
+
+    /// Der laufende Download oder das Modell, das eben fertig wurde
+    fn download_karte(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.bibliothek.download.stand() else { return self.fertig_karte(ui) };
+        let download = &self.bibliothek.download;
+        karte(ui, |ui| {
+            ui.horizontal(|ui| {
+                let breite = ui.available_width() - 280.0;
+                gekuerzt(ui, fett(&s.titel).size(17.0), breite);
+                rechts(ui, |ui| match &s.lage {
+                    Lage::Laeuft(_) => {
+                        if knopf(ui, true, Some(symbol::STOPP), "Anhalten").clicked() {
+                            download.anhalten();
+                        }
+                    }
+                    Lage::Angehalten(_) => {
+                        if hauptknopf(ui, true, symbol::HERUNTERLADEN, "Weiterladen").clicked() {
+                            download.fortsetzen();
+                        }
+                        if knopf(ui, true, Some(symbol::PAPIERKORB), "Verwerfen").clicked() {
+                            self.dialog = Some(Dialog::DownloadVerwerfen);
+                        }
+                    }
+                    Lage::Fertig => {}
+                });
+            });
+            ui.add(fortschrittsbalken(s.anteil()));
+            hinweis(ui, s.text());
+            match s.lage {
+                Lage::Laeuft(Some(text)) => _ = hinweis(ui, text),
+                Lage::Angehalten(Some(grund)) => _ = meldung(ui, Ton::Warnung, grund),
+                _ => {}
+            }
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn fertig_karte(&mut self, ui: &mut egui::Ui) {
+        let Some((id, name)) = &self.bibliothek.fertig else { return };
+        let nr = self.daten.modelle.iter().position(|m| m.id == *id);
+        let gezeigt = karte(ui, |ui| {
+            ui.horizontal(|ui| {
+                meldung(ui, Ton::Gut, format!("{name} ist geladen und steht in der Liste."));
+                // bei der Einrichtung gibt es noch keine Liste
+                self.seite == Seite::Neue && nr.is_some() && rechts(ui, |ui| knopf(ui, true, None, "Anzeigen").clicked())
+            })
+            .inner
+        });
+        if let Some(nr) = nr.filter(|_| gezeigt) {
+            self.bibliothek.fertig = None;
+            self.modell_waehlen(nr);
+        }
+    }
+
+    /// Klein unter der Modellliste, solange etwas geladen wird; ein Klick oeffnet die Seite
+    pub(super) fn download_in_der_liste(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.bibliothek.download.stand() else { return };
+        let zeile = ui.scope(|ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let wie = if matches!(s.lage, Lage::Angehalten(_)) { "angehalten" } else { "lädt" };
+            let text = format!("{} · {wie} · {:.0} %", s.titel, (s.anteil() * 100.0).floor());
+            ui.add(egui::Label::new(egui::RichText::new(text).small().weak()).truncate());
+            ui.add(fortschrittsbalken(s.anteil()));
+            ui.add_space(4.0);
+        });
+        let id = ui.make_persistent_id("download");
+        let klick = ui.interact(zeile.response.rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if klick.on_hover_text(s.text()).clicked() {
+            self.modelle_hinzufuegen();
+        }
     }
 }
 

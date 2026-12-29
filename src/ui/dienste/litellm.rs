@@ -40,7 +40,7 @@ impl LiteLlm {
         let l = LiteLlm::default();
         let (h, z) = (l.clone(), z.clone());
         let mut gemeldet = None;
-        threads::taeglich(move || {
+        threads::regelmaessig(24, move || {
             h.installiert_lesen();
             let ok = h.versionen_holen();
             let update = h.update();

@@ -19,6 +19,12 @@ endpoint for all your models.** Written in Rust (egui). No browser UI.
   turns automatic loading off, for example when other programs need the GPU.
 - **Runs search models next to the chat model.** Embedding and reranking models are found automatically, run on the CPU and start
   with the first request to `/v1/embeddings` or `/v1/rerank`, so the GPU stays free for the language model.
+- **Finds and downloads models.** Search Hugging Face for GGUF models and see for each version whether it fits your GPU before you
+  download it. Downloads can be paused and continue after a lost connection, standby or a restart.
+- **Compares profiles.** Loads each profile of a model in turn and measures reading and writing speed, GPU and RAM.
+- **Quick chat from any program.** A hotkey opens a small chat window with the loaded model. Off by default, and full-screen programs
+  keep the key.
+- **Works with Claude Code and Codex.** Ready-made lines connect them to your local model without touching your account settings.
 - **Combines local and cloud models.** It manages a local [LiteLLM](https://github.com/BerriAI/litellm) proxy, so tools such as
   OpenCode see local models, cloud providers and image models in one list. Everything is set up with forms, not config files.
 - **Shows what you use.** Requests and tokens per day and model. Only numbers are stored, never your conversations.
@@ -86,7 +92,7 @@ All servers listen on `127.0.0.1` only.
 | Port | Purpose |
 |---|---|
 | 4000 | LiteLLM: all local, cloud and image models |
-| 8098 | Gateway: OpenAI-compatible, loads the requested local model (`/v1/models`, `/v1/chat/completions`, `/v1/images/generations`) |
+| 8098 | Gateway: OpenAI-compatible, loads the requested local model (`/v1/models`, `/v1/chat/completions`, `/v1/images/generations`). Also speaks the Claude (`/v1/messages`) and Responses (`/v1/responses`) formats |
 | 8099 | Control API: `/status`, `/modelle`, `/start`, `/wechsel` (switch), `/stopp`, `/neustart`, `/auto_laden` |
 | 8080 | llama-server itself (port set per profile) |
 
@@ -95,6 +101,17 @@ your tool ─► LiteLLM :4000 ─┬─► cloud providers
                             └─► gateway :8098 ─┬─► llama-server (loads the model)
                                                └─► ComfyUI (images)
 ```
+
+**Websites are kept out.** Browsers let any website send requests to your own PC. The gateway and the control API refuse them and
+accept only pages served from this PC. llama-server accepts only its own chat page; to let another web front end talk to it directly,
+add `--cors-origins http://…` to the extra arguments of the profile.
+
+### Claude Code, Codex and other tools
+
+**Einstellungen → Programme anschließen** ("connect programs") gives you lines to paste into PowerShell. They apply to that one window
+(Claude Code) or to a separate profile (Codex), so your normal setup stays as it is. Use a profile with at least 32K context, better
+64K. If a tool asks for a reasoning effort the model does not know, the gateway picks the closest one that works. Everything else can
+use `http://127.0.0.1:8098/v1` with any API key.
 
 ### MCP server
 
@@ -107,9 +124,10 @@ Tools cover status, models, memory plan, profiles, start, switch, stop, logs and
 ## Privacy
 
 - Everything runs on your PC. The app connects to the internet only to check GitHub and PyPI for updates, to download what you install,
-  and to reach the cloud providers you add.
+  to search Hugging Face when you ask it to, and to reach the cloud providers you add.
 - API keys stay in `litellm\.env` or in your Windows user variables.
-- The usage file contains model names and counts, no text.
+- The usage file contains model names and counts, no text. The log (`logs\llama-control.log`) contains no conversations either, and
+  quick chats are never saved.
 
 ## Building
 

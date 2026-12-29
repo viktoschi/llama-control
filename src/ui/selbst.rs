@@ -24,7 +24,7 @@ impl Selbst {
     pub fn neu(z: Geteilt, fenster: Fenster) -> Selbst {
         let s = Selbst { stand: Default::default(), vorgang: Default::default(), z, fenster };
         let h = s.clone();
-        threads::taeglich(move || h.pruefen());
+        threads::regelmaessig(24, move || h.pruefen());
         s
     }
 
@@ -53,7 +53,7 @@ impl Selbst {
     /// Laden, die exe ersetzen, die neue starten und diese beenden
     fn aktualisieren(&self, neu: Neu) {
         let wieder = Wieder {
-            modell: self.z.lesen().eigen.clone(),
+            modell: self.z.lesen().eigen.map(|(modell, profil)| (modell, profil.name)),
             comfy: comfy::pid().is_some(),
             // mit „LiteLLM mit Llama Control starten“ tut die neue das ohnehin
             litellm: litellm::pid().is_some() && !konfig::einstellungen_laden().litellm,

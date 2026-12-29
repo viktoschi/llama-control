@@ -33,6 +33,19 @@ fn mcp_server(e: &Einstellungen) -> Option<String> {
     (!server.is_empty()).then(|| json!({"mcpServers": server}).to_string())
 }
 
+/// Der Befehl fuers Protokoll: Schluessel aus den zusaetzlichen Argumenten gehoeren in keine Datei
+pub fn ohne_schluessel(befehl: &str) -> String {
+    let schluessel = regex::Regex::new(r#"(--api-key|--hf-token|-hft)\s+("[^"]*"|\S+)"#).unwrap();
+    schluessel.replace_all(befehl, "$1 …").into_owned()
+}
+
+/// Woher Browser an einen llama-server schreiben duerfen (`--cors-origins`): nur von seinem eigenen Chat, der immer darf.
+/// Der Name von Docker Desktop steht dabei, damit auch Container diesen PC unter ihm erreichen. Ohne die Angabe
+/// beantwortet llama-server die Anfragen jeder Webseite.
+pub fn erlaubte_herkunft(port: u16) -> String {
+    format!("http://host.docker.internal:{port}")
+}
+
 /// Argumente fuer llama-server, ohne den Programmnamen
 pub fn bauen(modell: &Modell, a: &Analyse, p: &Profil, plan: &Plan, e: &Einstellungen) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
@@ -59,6 +72,9 @@ pub fn bauen(modell: &Modell, a: &Analyse, p: &Profil, plan: &Plan, e: &Einstell
     add(&[&"-ctk", &p.kv, &"-ctv", &p.kv, &"-c", &p.kontext, &"-b", &q.batch, &"-ub", &q.ubatch]);
     add(&[&"-t", &q.threads, &"-tb", &q.threads_batch]);
     add(&[&"--host", &"127.0.0.1", &"--port", &p.port, &"--alias", &modell.id, &"--jinja", &"--metrics"]);
+    if !p.extra.contains("--cors-origins") {
+        add(&[&"--cors-origins", &erlaubte_herkunft(p.port)]);
+    }
     if plan.modus == Modus::Cache {
         // passt fast alles in den Cache, soll jeder Fehlgriff ihn fuellen (Anteil 0)
         let anteil = if plan.cache_mib >= 0.9 * a.experten_mib { 0.0 } else { p.cpu_share };
@@ -118,6 +134,9 @@ mod tests {
         assert!(t.starts_with(r#""C:\l.exe" -m "D:\mein modell.gguf" --load-mode none --cache-ram 2048"#), "{t}");
         assert!(t.contains("--mmproj b.gguf --no-mmproj-offload --temp 0.8 --top-p 0.95"), "{t}");
         assert!(t.ends_with(r#"--seed -1 -n -1 --x "a b""#), "{t}");
+        assert!(t.contains("--port 8080 ") && t.contains("--cors-origins http://host.docker.internal:8080 "), "{t}");
+        let eigene = Profil { extra: "--cors-origins https://chat.example".into(), ..Default::default() };
+        assert_eq!(text(&eigene, &Plan::default()).matches("--cors-origins").count(), 1, "die eigene Angabe gilt");
 
         let werkzeuge = |agent| bauen(&modell, &a, &p, &Plan::default(), &Einstellungen { agent, websuche: true, ..Default::default() });
         let mit_agent = werkzeuge(true).join(" ");

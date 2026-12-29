@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 // Dienste und Schnittstellen
+mod anpassung;
 mod api;
 mod arbeitsordner;
 mod bildwerkzeug;
@@ -17,6 +18,7 @@ mod litellm;
 mod llamacpp;
 mod mcp;
 mod nutzung;
+mod schnellchat;
 mod tray;
 mod ui;
 mod websuche;
@@ -24,7 +26,9 @@ mod weiche;
 // Modelle und Werte
 mod analyse;
 mod gguf;
+mod huggingface;
 mod konfig;
+mod modelldownload;
 mod plan;
 mod startbefehl;
 mod startmodelle;
@@ -34,19 +38,24 @@ mod argumente;
 mod attrappe;
 mod befehlszeile;
 mod felder;
+mod gespraech;
 mod kodierung;
 mod netz;
 mod pakete;
-mod selbstupdate;
+mod protokoll;
 mod prozess;
+mod selbstupdate;
 mod speicher;
 mod system;
 mod threads;
+mod vergleich;
 mod vorgang;
+mod waechter;
 mod zeit;
 
 use fenster::Fenster;
 use kern::{Art, Geteilt, Steuerung};
+use protokoll::Zeile;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -74,13 +83,30 @@ fn main() -> eframe::Result {
     selbstupdate::aufraeumen();
     let (fenster, wuensche) = Fenster::neu();
     let (z, kern) = kern::starten(fenster.clone());
+    abstuerze_melden(z.clone());
+    z.log(format!("{} v{} gestartet", konfig::NAME, selbstupdate::version()), Art::Info);
+    waechter::starten(z.clone());
     dienste_starten(&z, &kern, &fenster);
     if let Some((_, wieder)) = nach_update {
         wieder.ausfuehren(&z, &kern);
     }
+    schnellchat::starten(z.clone());
     tray::starten(z.clone(), kern.clone(), fenster.clone());
     let versteckt = argv.iter().any(|a| a == "--versteckt");
-    ui::oeffnen(z, kern, fenster, wuensche, versteckt)
+    let ende = ui::oeffnen(z.clone(), kern, fenster, wuensche, versteckt);
+    z.log(format!("{} beendet", konfig::NAME), Art::Info);
+    ende
+}
+
+/// Stuerzt ein Thread ab, steht der Grund im Protokoll; eine Konsole, die ihn zeigen koennte, gibt es nicht
+fn abstuerze_melden(z: Geteilt) {
+    std::panic::set_hook(Box::new(move |absturz| {
+        let zeile = Zeile::neu(&format!("Programmfehler: {absturz}"), Art::Fehler);
+        protokoll::schreiben(&zeile);
+        // ins Fenster ueber einen anderen Thread: Der abstuerzende haelt vielleicht gerade die Sperre des Zustands
+        let z = z.clone();
+        std::thread::spawn(move || z.aendern(|z| z.zeile(zeile)));
+    }));
 }
 
 /// false, wenn Llama Control schon laeuft
@@ -109,10 +135,8 @@ fn dienste_starten(z: &Geteilt, kern: &Steuerung, fenster: &Fenster) {
     }
     // beim Start und danach alle 6 Stunden: neue Modelle der Anbieter holen; Neustart nur bei Aenderung
     let z = z.clone();
-    std::thread::spawn(move || {
-        loop {
-            litellm::aktualisieren(&z);
-            std::thread::sleep(Duration::from_secs(6 * 3600));
-        }
+    threads::regelmaessig(6, move || {
+        litellm::aktualisieren(&z);
+        true
     });
 }

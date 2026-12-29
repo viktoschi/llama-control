@@ -1,8 +1,8 @@
 //! Was der GGUF-Kopf ueber ein Modell verraet: Gewichte, Experten, Kontext, Bedarf des KV-Cache,
 //! Engram-Tabellen und Faehigkeiten. Gilt fuer jedes Modell, nichts ist auf eines zugeschnitten.
 
-use crate::gguf::{Gguf, Wert, typ_name};
-use crate::konfig::Modell;
+use crate::gguf::{Gguf, Tensor, Wert, typ_name};
+use crate::konfig::{Empfehlung, Modell, Parameter};
 use crate::speicher::{self, MIB};
 use crate::{system, threads};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,12 +37,22 @@ pub struct Analyse {
     pub fenster: u32,
     /// laut Chat-Template
     pub faehigkeiten: Faehigkeiten,
+    /// Sampling-Werte, die der Hersteller in die Datei geschrieben hat
+    pub empfehlung: Option<Empfehlung>,
 }
 
 impl Analyse {
     /// Liest den Kopf der Modelldateien (unter 0,1 s)
     pub fn lesen(modell: &Modell) -> Result<Analyse, String> {
         let g = Gguf::lesen(Path::new(&modell.datei))?;
+        let mut a = Analyse::aus_kopf(&g);
+        a.mmproj_mib = modell.mmproj.as_ref().map_or(0.0, |m| speicher::von_datei(Path::new(m)));
+        a.engramme = engramme_finden(modell, &a);
+        Ok(a)
+    }
+
+    /// Was allein im Kopf steht, ohne die Dateien daneben
+    pub fn aus_kopf(g: &Gguf) -> Analyse {
         let ganz = |name: &str| g.arch_zahl(name).unwrap_or(0.0) as u32;
         let mut a = Analyse {
             architektur: g.architektur().to_string(),
@@ -51,14 +61,18 @@ impl Analyse {
             kontext_max: ganz("context_length"),
             fenster: ganz("attention.sliding_window"),
             hat_mtp: ganz("nextn_predict_layers") > 0,
-            mmproj_mib: modell.mmproj.as_ref().map_or(0.0, |m| speicher::von_datei(Path::new(m))),
             faehigkeiten: Faehigkeiten::aus_vorlage(g.meta.get("tokenizer.chat_template").and_then(Wert::text).unwrap_or("")),
+            empfehlung: empfehlung(g),
             ..Analyse::default()
         };
-        a.gewichte_zaehlen(&g);
-        a.kv_schaetzen(&g);
-        a.engramme = engramme_finden(modell, &a);
-        Ok(a)
+        a.gewichte_setzen(Gewichte::zaehlen(&g.tensoren));
+        a.typen_bestimmen(g);
+        a.kv_schaetzen(g);
+        a
+    }
+
+    pub fn gewichte_setzen(&mut self, g: Gewichte) {
+        (self.dicht_mib, self.experten_mib, self.ple_mib) = (g.dicht, g.experten, g.engram);
     }
 
     pub fn gewichte_mib(&self) -> f64 {
@@ -69,25 +83,17 @@ impl Analyse {
         self.experten_mib > 0.0
     }
 
-    fn gewichte_zaehlen(&mut self, g: &Gguf) {
-        let mut je_typ: BTreeMap<u32, f64> = BTreeMap::new();
+    /// Quantisierung der Engram-Tabelle und die, die den groessten Teil der uebrigen Gewichte ausmacht
+    fn typen_bestimmen(&mut self, g: &Gguf) {
+        let mut je_typ: BTreeMap<u32, u64> = BTreeMap::new();
         for t in &g.tensoren {
-            let mib = t.bytes as f64 / MIB;
             if t.ist_engram() {
-                self.ple_mib += mib;
                 self.ple_typ = typ_name(t.typ).to_string();
-                continue;
-            }
-            if t.ist_experte() {
-                self.experten_mib += mib;
-            } else {
-                self.dicht_mib += mib;
-            }
-            if t.ist_experte() || t.name.starts_with("blk.") {
-                *je_typ.entry(t.typ).or_default() += mib;
+            } else if t.ist_experte() || t.name.starts_with("blk.") {
+                *je_typ.entry(t.typ).or_default() += t.bytes;
             }
         }
-        if let Some((typ, _)) = je_typ.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+        if let Some((typ, _)) = je_typ.iter().max_by_key(|(_, bytes)| **bytes) {
             self.haupt_typ = typ_name(*typ).to_string();
         }
     }
@@ -141,6 +147,61 @@ impl Analyse {
             _ => self.architektur.starts_with("gemma3") && schicht % 6 != 5,
         }
     }
+}
+
+/// Wie schwer die Teile eines Modells sind (MiB)
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Gewichte {
+    /// ausser Experten und Engram
+    pub dicht: f64,
+    pub experten: f64,
+    /// eingebaute Engram-Tabelle
+    pub engram: f64,
+}
+
+impl Gewichte {
+    pub fn zaehlen(tensoren: &[Tensor]) -> Gewichte {
+        let mut g = Gewichte::default();
+        for t in tensoren {
+            let teil = if t.ist_engram() {
+                &mut g.engram
+            } else if t.ist_experte() {
+                &mut g.experten
+            } else {
+                &mut g.dicht
+            };
+            *teil += t.bytes as f64 / MIB;
+        }
+        g
+    }
+
+    /// Dieselbe Aufteilung bei einer anderen Gesamtgroesse
+    pub fn bei(self, mib: f64) -> Gewichte {
+        let mal = mib / (self.dicht + self.experten + self.engram).max(1e-9);
+        Gewichte { dicht: self.dicht * mal, experten: self.experten * mal, engram: self.engram * mal }
+    }
+
+    pub fn plus(self, b: Gewichte) -> Gewichte {
+        Gewichte { dicht: self.dicht + b.dicht, experten: self.experten + b.experten, engram: self.engram + b.engram }
+    }
+}
+
+/// Nicht jeder Hersteller nennt alle Werte; was fehlt, bleibt bei der Vorgabe von llama.cpp
+fn empfehlung(g: &Gguf) -> Option<Empfehlung> {
+    let wert = |name: &str| g.meta.get(&format!("general.sampling.{name}")).and_then(Wert::zahl).map(|z| z as f32);
+    let werte = ["temp", "top_p", "top_k", "min_p", "penalty_repeat"].map(wert);
+    werte.iter().any(Option::is_some).then(|| {
+        let v = Parameter::default();
+        let [temp, top_p, top_k, min_p, repeat] = werte;
+        Empfehlung {
+            temp: temp.unwrap_or(v.temp),
+            top_p: top_p.unwrap_or(v.top_p),
+            top_k: top_k.map_or(v.top_k, |k| k as i32),
+            min_p: min_p.unwrap_or(v.min_p),
+            presence_penalty: v.presence_penalty,
+            repeat_penalty: repeat.unwrap_or(v.repeat_penalty),
+        }
+    })
 }
 
 // ---------------------------------------------------------------- Engram
@@ -275,6 +336,26 @@ mod tests {
         assert_eq!((wahl("auto"), wahl("c")), (Some("b"), Some("c")));
         assert_eq!(wahl("geloescht"), Some("eingebaut"), "Datei weg: die erste nehmen");
         assert_eq!(engram_waehlen(&[], "auto"), None);
+    }
+
+    #[test]
+    fn empfehlung_des_herstellers() {
+        let mut g = Gguf::default();
+        assert!(empfehlung(&g).is_none());
+        for (name, wert) in [("temp", 1.0), ("top_k", 20.0)] {
+            g.meta.insert(format!("general.sampling.{name}"), Wert::Zahl(wert));
+        }
+        let e = empfehlung(&g).unwrap();
+        assert_eq!((e.temp, e.top_k, e.top_p, e.min_p, e.repeat_penalty), (1.0, 20, 0.95, 0.05, 1.0), "Rest wie bei llama.cpp");
+    }
+
+    #[test]
+    fn aufteilung_bei_anderer_groesse() {
+        let t = |name: &str, mib: u64| Tensor { name: name.into(), typ: 0, bytes: mib << 20 };
+        let g = Gewichte::zaehlen(&[t("blk.0.attn_k.weight", 1), t("blk.0.ffn_up_exps.weight", 3), t("per_layer_token_embd.weight", 4)]);
+        assert_eq!(g, Gewichte { dicht: 1.0, experten: 3.0, engram: 4.0 });
+        assert_eq!(g.bei(16.0), Gewichte { dicht: 2.0, experten: 6.0, engram: 8.0 });
+        assert_eq!(Gewichte::default().bei(16.0), Gewichte::default(), "nichts bleibt nichts");
     }
 
     #[test]

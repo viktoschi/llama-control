@@ -42,7 +42,7 @@ impl LlamaCpp {
     pub fn neu(z: Geteilt, kern: Steuerung, ordner: OrdnerWahl) -> LlamaCpp {
         let l = LlamaCpp { stand: Default::default(), vorgang: Default::default(), z, kern, ordner };
         let h = l.clone();
-        threads::taeglich(move || {
+        threads::regelmaessig(24, move || {
             h.lokal_lesen();
             h.pruefen()
         });

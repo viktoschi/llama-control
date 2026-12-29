@@ -1,10 +1,9 @@
-//! Kleine Modelle zum Loslegen: laedt sie auf Klick von Hugging Face in den Modellordner.
+//! Kleine Modelle zum Loslegen, auf Klick von Hugging Face.
 //! Stand und Pruefsumme sind fest eingetragen, damit genau die geprueften Dateien ankommen.
 
 use crate::konfig::{self, Empfehlung, Modell};
-use crate::pakete::{self, Paket};
-use crate::vorgang::Vorgang;
-use std::path::PathBuf;
+use crate::modelldownload::Auftrag;
+use crate::pakete::Paket;
 
 pub struct Startmodell {
     pub name: &'static str,
@@ -50,22 +49,36 @@ impl Startmodell {
         modelle.iter().any(|m| m.datei.to_lowercase().ends_with(&self.datei.to_lowercase()))
     }
 
-    /// Laedt die Datei; liegt sie schon unversehrt da, wird sie genommen
-    pub fn holen(&self, v: &Vorgang) -> Result<PathBuf, String> {
+    /// Zum Herunterladen, mit den Werten, die der Hersteller empfiehlt
+    pub fn auftrag(&self) -> Auftrag {
         let paket = Paket {
             name: self.datei.into(),
             url: format!("https://huggingface.co/{}/resolve/{}/{}", self.projekt, self.stand, self.datei),
             groesse: self.groesse,
             sha256: Some(self.sha256.into()),
         };
-        pakete::holen_nach(&paket, &konfig::modell_ordner().join("MiniCPM5"), v)
+        let werte = Empfehlung { temp: self.temp, top_p: 0.95, top_k: 0, min_p: 0.0, presence_penalty: 0.0, repeat_penalty: 1.05 };
+        Auftrag {
+            titel: self.name.into(),
+            ordner: konfig::modell_ordner().join("MiniCPM5"),
+            dateien: vec![paket],
+            name: Some(self.name.into()),
+            sampling: Some(werte),
+            ..Auftrag::default()
+        }
     }
+}
 
-    /// Eintrag fuer die Modellliste, mit den Werten, die der Hersteller empfiehlt
-    pub fn eintrag(&self, pfad: &std::path::Path, vorhandene: &[Modell]) -> Modell {
-        let mut m = konfig::modell_aus_datei(pfad, vorhandene);
-        m.name = self.name.into();
-        m.sampling = Some(Empfehlung { temp: self.temp, top_p: 0.95, top_k: 0, min_p: 0.0, presence_penalty: 0.0, repeat_penalty: 1.05 });
-        m
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eintrag_mit_namen_und_werten() {
+        for m in &ALLE {
+            let eintrag = m.auftrag().eintrag(&[]);
+            assert_eq!((eintrag.name.as_str(), eintrag.sampling.as_ref().unwrap().temp), (m.name, m.temp));
+            assert!(m.in_der_liste(&[eintrag]));
+        }
     }
 }

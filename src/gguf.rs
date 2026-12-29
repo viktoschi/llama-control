@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Error, Read, Result as IoErgebnis, Seek};
+use std::io::{BufReader, Error, Read, Result as IoErgebnis};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -88,9 +88,38 @@ impl Gguf {
     }
 
     fn dazu(&mut self, pfad: PathBuf) -> Result<(), String> {
-        lies_datei(&pfad, self).map_err(|e| format!("{}: {e}", pfad.display()))?;
+        let gelesen = File::open(&pfad).and_then(|datei| {
+            let laenge = datei.metadata()?.len();
+            lies_kopf(BufReader::with_capacity(1 << 20, datei), laenge, self)
+        });
+        gelesen.map_err(|e| format!("{}: {e}", pfad.display()))?;
         self.dateien.push(pfad);
         Ok(())
+    }
+
+    /// Kopf einer Datei, die (noch) nicht auf diesem PC liegt; `laenge` ist ihre ganze Groesse.
+    /// Liest nur so weit wie noetig.
+    pub fn aus_strom(r: impl Read, laenge: u64) -> Result<Gguf, String> {
+        let mut g = Gguf::default();
+        lies_kopf(BufReader::with_capacity(1 << 16, r), laenge, &mut g).map_err(|e| e.to_string())?;
+        Ok(g)
+    }
+
+    /// Der naechste Teil eines geteilten Modells
+    pub fn anhaengen(&mut self, teil: Gguf) {
+        for (name, wert) in teil.meta {
+            self.meta.entry(name).or_insert(wert);
+        }
+        self.tensoren.extend(teil.tensoren);
+    }
+
+    /// Bildmodelle (Flux …), Text-Encoder, Embeddings und Reranker gibt es auch als GGUF; als Chat-Modell starten sie nicht
+    pub fn ist_sprachmodell(&self) -> bool {
+        let arch = self.architektur();
+        self.meta.contains_key("tokenizer.ggml.model")
+            && self.arch_wert("pooling_type").is_none()
+            && !arch.contains("bert")
+            && !arch.starts_with("t5")
     }
 
     pub fn architektur(&self) -> &str {
@@ -157,6 +186,9 @@ fn lies_wert(r: &mut impl Read, typ: u32) -> IoErgebnis<Wert> {
         8 => Wert::Text(lies_text(r)?),
         9 => {
             let inhalt = lies_u32(r)?;
+            if inhalt == 9 {
+                return Err(Error::other("Liste in einer Liste"));
+            }
             let n = lies_u64(r)?;
             let mut liste = Vec::new();
             for _ in 0..n {
@@ -175,17 +207,34 @@ fn lies_wert(r: &mut impl Read, typ: u32) -> IoErgebnis<Wert> {
     })
 }
 
-/// Kopf einer Datei lesen und ihre Metadaten und Tensoren zu `gguf` nehmen
-fn lies_datei(pfad: &Path, gguf: &mut Gguf) -> IoErgebnis<()> {
-    let datei = File::open(pfad)?;
-    let laenge = datei.metadata()?.len();
-    let mut r = BufReader::with_capacity(1 << 20, datei);
+/// Zaehlt mit, wie weit schon gelesen ist
+struct Zaehler<R> {
+    leser: R,
+    gelesen: u64,
+}
+
+impl<R: Read> Read for Zaehler<R> {
+    fn read(&mut self, puffer: &mut [u8]) -> IoErgebnis<usize> {
+        let n = self.leser.read(puffer)?;
+        self.gelesen += n as u64;
+        Ok(n)
+    }
+}
+
+/// Kopf einer Datei mit dieser Laenge lesen und ihre Metadaten und Tensoren zu `gguf` nehmen
+fn lies_kopf(leser: impl Read, laenge: u64, gguf: &mut Gguf) -> IoErgebnis<()> {
+    /// mehr Tensoren oder Werte hat kein Modell, die Datei ist beschaedigt
+    const HOECHSTENS: u64 = 1_000_000;
+    let mut r = Zaehler { leser, gelesen: 0 };
     if &lies::<4>(&mut r)? != b"GGUF" {
         return Err(Error::other("keine GGUF-Datei"));
     }
     let _version = lies_u32(&mut r)?;
     let n_tensoren = lies_u64(&mut r)?;
     let n_werte = lies_u64(&mut r)?;
+    if n_tensoren.max(n_werte) > HOECHSTENS {
+        return Err(Error::other("Kopf beschädigt"));
+    }
     let mut ausrichtung = 32u64;
     for _ in 0..n_werte {
         let name = lies_text(&mut r)?;
@@ -194,7 +243,7 @@ fn lies_datei(pfad: &Path, gguf: &mut Gguf) -> IoErgebnis<()> {
         if name == "general.alignment"
             && let Some(z) = wert.zahl()
         {
-            ausrichtung = z as u64;
+            ausrichtung = (z as u64).max(1);
         }
         gguf.meta.entry(name).or_insert(wert);
     }
@@ -207,7 +256,7 @@ fn lies_datei(pfad: &Path, gguf: &mut Gguf) -> IoErgebnis<()> {
         }
         infos.push((name, lies_u32(&mut r)?, lies_u64(&mut r)?));
     }
-    let daten_start = r.stream_position()?.div_ceil(ausrichtung) * ausrichtung;
+    let daten_start = r.gelesen.div_ceil(ausrichtung) * ausrichtung;
     let daten_laenge = laenge.saturating_sub(daten_start);
     // jeder Tensor reicht bis zum Beginn des naechsten
     infos.sort_by_key(|i| i.2);
@@ -299,6 +348,16 @@ pub mod tests {
         assert!(matches!(g.arch_wert("lang"), Some(Wert::Liste(l)) if l.is_empty()), "lange Listen nur ueberlesen");
         let groessen: Vec<_> = g.tensoren.iter().map(|t| (t.bytes, t.ist_engram(), t.ist_experte())).collect();
         assert_eq!(groessen, [(64, true, false), (100, false, true)]);
+
+        // aus dem Netz genuegt der Anfang der Datei
+        let ganz = beispiel();
+        let kopf = Gguf::aus_strom(&ganz[..ganz.len() - 164], ganz.len() as u64).unwrap();
+        assert_eq!(kopf.tensoren.iter().map(|t| t.bytes).collect::<Vec<_>>(), [64, 100]);
+        assert!(kopf.ist_sprachmodell());
+        assert!(!Gguf::aus_strom(&embedding()[..], 9_999).unwrap().ist_sprachmodell());
+        assert!(Gguf::aus_strom(&ganz[..200], ganz.len() as u64).is_err(), "zu kurz");
+        let riesig = [&ganz[..8], &u64::MAX.to_le_bytes()[..], &ganz[16..]].concat();
+        assert!(Gguf::aus_strom(&riesig[..], ganz.len() as u64).unwrap_err().contains("beschädigt"));
 
         std::fs::write(&pfad, b"GGUX....").unwrap();
         assert!(Gguf::lesen(&pfad).unwrap_err().contains("keine GGUF-Datei"));

@@ -4,7 +4,7 @@ use super::dienste::{Dienst, Lage};
 use super::elemente::*;
 use super::{Ansicht, App, hilfe};
 use crate::kern::{self, Art, Zustand};
-use crate::{comfy, konfig, litellm, system, weiche};
+use crate::{comfy, konfig, litellm, protokoll, system, weiche, zeit};
 use eframe::egui::{self, RichText, Vec2};
 
 // Platz in der Kopfzeile: Name, eine Speicheranzeige und die beiden Knoepfe, je mit Abstand
@@ -116,6 +116,9 @@ impl App {
             ui.horizontal(|ui| {
                 titel(ui, "Protokoll");
                 rechts(ui, |ui| {
+                    if knopf(ui, true, None, "Alles im Editor öffnen").clicked() {
+                        system::im_editor(&protokoll::pfad());
+                    }
                     if knopf(ui, true, None, "Startprotokoll öffnen").clicked() {
                         system::im_editor(&kern::log_pfad());
                     }
@@ -126,8 +129,13 @@ impl App {
             });
             egui::ScrollArea::vertical().id_salt("log").max_height(180.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                for (text, art) in &z.protokoll {
-                    ui.label(fest(text).color(farbe_von(*art)));
+                let mut tag = "";
+                for zeile in &z.protokoll {
+                    if zeile.tag() != tag {
+                        tag = zeile.tag();
+                        hinweis(ui, zeit::deutsch(tag));
+                    }
+                    ui.label(fest(zeile.ohne_tag()).color(farbe_von(zeile.art)));
                 }
             });
         }
@@ -144,7 +152,8 @@ impl App {
             let letzte_zeile = z.protokoll.back().filter(|_| !self.protokoll_offen);
             let (text, farbe) = match (frische_meldung, letzte_zeile) {
                 (Some((text, _)), _) => (text.as_str(), f.akzent),
-                (None, Some((text, art))) => (text.as_str(), farbe_von(*art)),
+                (None, Some(zeile)) if zeile.tag() == zeit::heute() => (zeile.ohne_tag(), farbe_von(zeile.art)),
+                (None, Some(zeile)) => (zeile.ganz(), farbe_von(zeile.art)),
                 _ => ("", f.text_leise),
             };
             let breite = (ui.available_width() - 230.0).max(100.0);

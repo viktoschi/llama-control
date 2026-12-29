@@ -1,9 +1,11 @@
 //! Oberflaeche (egui). `App` haelt den Stand des Fensters, was es zeigt, steht in eigenen Modulen:
-//! `rahmen` Kopf und Fuss, `liste` die Modelle links, `modell` ein Modell, `bibliothek` neue Modelle,
-//! `einrichtung` der erste Start, `llamacpp` und `dienste` die uebrigen Reiter, `dialoge` Rueckfragen.
+//! `rahmen` Kopf und Fuss, `liste` die Modelle links, `modell` ein Modell, `vergleich` seine Profile, `bibliothek` und
+//! `suche` neue Modelle, `einrichtung` der erste Start, `llamacpp` und `dienste` die uebrigen Reiter, `dialoge` Rueckfragen.
+//! Ein eigenes Fenster in einem eigenen Prozess ist `schnellchat`; `formatiert` zeichnet darin die Antworten.
 //! Darunter liegen `stil` (Farben, Schriften), `elemente` (Bausteine), `hilfe` (Erklaerungen) und `ordner` (Auswahl).
 
 mod analysen;
+mod anschluss;
 mod bibliothek;
 #[cfg(debug_assertions)]
 pub mod bilder;
@@ -12,6 +14,7 @@ mod dienste;
 mod einrichtung;
 mod einstellungen;
 mod elemente;
+mod formatiert;
 mod hilfe;
 mod hilfsmodell;
 #[cfg(test)]
@@ -21,27 +24,32 @@ mod llamacpp;
 mod modell;
 mod ordner;
 mod rahmen;
+pub mod schnellchat;
 mod selbst;
 mod stil;
+mod suche;
+mod vergleich;
 
 use self::analysen::Analysen;
+use self::anschluss::Anschluss;
+use self::bibliothek::Bibliothek;
 use self::dialoge::Dialog;
 use self::dienste::{Dienst, Dienste};
 use self::elemente::*;
 use self::llamacpp::LlamaCpp;
 use self::ordner::OrdnerWahl;
 use self::selbst::Selbst;
+use self::vergleich::Vergleichsseite;
 use crate::fenster::{self, Fenster, Wunsch};
 use crate::kern::{Art, Geteilt, Steuerung, Zustand};
 use crate::konfig::{self, Einstellungen, Modell, ModellDatei, Profil};
 use crate::plan::{self, Messung, Plan};
-use crate::vorgang::{Ergebnis, Vorgang};
+use crate::vergleich::Vergleich;
+use crate::vorgang::Ergebnis;
 use crate::{analyse, comfy, hilfsmodelle, litellm, tray};
 use eframe::egui;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Hauptreiter im Kopf
@@ -62,12 +70,24 @@ impl Ansicht {
     }
 }
 
+/// Was im Reiter „Modelle“ neben der Liste zu sehen ist
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Seite {
+    /// das gewaehlte Modell
+    Modell,
+    /// seine Profile im Vergleich
+    Vergleich,
+    /// Modelle hinzufuegen
+    Neue,
+}
+
 struct App {
     z: Geteilt,
     kern: Steuerung,
     wuensche: Receiver<Wunsch>,
     einst: Einstellungen,
     ansicht: Ansicht,
+    seite: Seite,
 
     // Modelle und Profile
     daten: ModellDatei,
@@ -88,15 +108,13 @@ struct App {
     // Inhalt der Reiter
     /// Einrichtung statt Modellansicht zeigen
     einrichtung_offen: bool,
-    /// gefundene Modelldateien und ob sie angehakt sind
-    bibliothek: Option<Vec<(PathBuf, bool)>>,
-    startmodelle: Vorgang,
-    /// fertig geladenes Startmodell, das noch in die Liste muss
-    geladen: Arc<Mutex<Option<(usize, PathBuf)>>>,
+    vergleich: Vergleichsseite,
+    bibliothek: Bibliothek,
     ordner: OrdnerWahl,
     llamacpp: LlamaCpp,
     selbst: Selbst,
     dienste: Dienste,
+    anschluss: Anschluss,
 
     // Fenster
     dialog: Option<Dialog>,
@@ -132,7 +150,9 @@ pub fn oeffnen(z: Geteilt, kern: Steuerung, fenster: Fenster, wuensche: Receiver
     let optionen = eframe::NativeOptions { viewport: ansicht, ..Default::default() };
     let erzeugen = move |cc: &eframe::CreationContext| {
         fenster.verbinden(cc.egui_ctx.clone());
-        App::neu(&cc.egui_ctx, z, kern, fenster, wuensche, versteckt)
+        let app = App::neu(&cc.egui_ctx, z, kern, fenster, wuensche, versteckt);
+        app.bibliothek.download.wiederaufnehmen();
+        app
     };
     eframe::run_native(konfig::NAME, optionen, Box::new(|cc| Ok(Box::new(erzeugen(cc)))))
 }
@@ -163,11 +183,14 @@ impl App {
             llamacpp: LlamaCpp::neu(z.clone(), kern.clone(), ordner.clone()),
             selbst: Selbst::neu(z.clone(), fenster),
             dienste: Dienste::neu(z.clone(), ordner.clone()),
+            vergleich: Vergleichsseite::neu(Vergleich::neu(z.clone(), kern.clone(), konfig::daten_pfad("vergleiche.json"))),
+            bibliothek: Bibliothek::neu(z.clone()),
             z,
             kern,
             wuensche,
             einst,
             ansicht: Ansicht::Modelle,
+            seite: Seite::Modell,
             daten,
             gewaehlt,
             hilfsmodell: None,
@@ -179,10 +202,8 @@ impl App {
             profile: Vec::new(),
             profil: Profil::default(),
             profil_gespeichert: Profil::default(),
-            bibliothek: None,
-            startmodelle: Vorgang::default(),
-            geladen: Default::default(),
             ordner,
+            anschluss: Anschluss::default(),
             dialog: None,
             meldung: None,
             protokoll_offen: false,
@@ -194,6 +215,9 @@ impl App {
             bilder: None,
         };
         app.modell_waehlen(gewaehlt);
+        if app.einrichtung_offen {
+            app.modelle_suchen();
+        }
         app
     }
 
@@ -292,6 +316,7 @@ impl App {
     fn modell_waehlen(&mut self, i: usize) {
         self.gewaehlt = i;
         self.hilfsmodell = None;
+        self.seite = Seite::Modell;
         let Some(m) = self.daten.modelle.get(i).cloned() else { return };
         self.einstellen(|e| e.modell = Some(m.id.clone()));
         self.profile = konfig::profile_liste(&m);
@@ -355,7 +380,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                fenster::zeigen(true);
+                fenster::zeigen(konfig::NAME, true);
             }
             Wunsch::DunkelUmschalten => self.dunkel_umschalten(ctx),
             Wunsch::Beenden => {
@@ -378,7 +403,7 @@ impl App {
             return;
         }
         self.verstecken_nach -= 1;
-        if self.verstecken_nach == 0 && !fenster::zeigen(false) {
+        if self.verstecken_nach == 0 && !fenster::zeigen(konfig::NAME, false) {
             self.verstecken_nach = 1; // Fenster noch nicht da: naechstes Bild erneut
         }
         ctx.request_repaint();
@@ -402,12 +427,12 @@ impl App {
             // ein minimiertes Fenster zeichnet nicht und der Kern weckt es nicht mehr: selbst wieder nachsehen
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        self.startmodell_aufnehmen();
+        self.download_abholen();
         self.dateien_pruefen();
         // Schliessen heisst: in den Infobereich
         if ctx.input(|i| i.viewport().close_requested()) && !self.beenden {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            fenster::zeigen(false);
+            fenster::zeigen(konfig::NAME, false);
         }
         if self.messungen_zeit.elapsed() >= Duration::from_secs(5) {
             self.messungen_lesen();
@@ -436,12 +461,15 @@ impl App {
         }
         egui::CentralPanel::default().frame(flaeche(16, 12)).show(ui, |ui| match self.ansicht {
             Ansicht::Modelle if self.einrichtung_offen => self.einrichtung(ui),
-            Ansicht::Modelle => {
-                self.einfuehrung(ui);
-                self.llama_fehlt(ui);
-                self.neue_modelle_karte(ui);
-                self.modellansicht(ui, &zustand);
-            }
+            Ansicht::Modelle => match self.seite {
+                Seite::Neue => self.hinzufuegen_ansicht(ui),
+                Seite::Vergleich => self.vergleich_ansicht(ui, &zustand),
+                Seite::Modell => {
+                    self.einfuehrung(ui);
+                    self.llama_fehlt(ui);
+                    self.modellansicht(ui, &zustand);
+                }
+            },
             Ansicht::Einstellungen => {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     self.einstellungen(ui);

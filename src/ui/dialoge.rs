@@ -3,6 +3,7 @@
 use super::App;
 use super::elemente::*;
 use crate::konfig;
+use crate::speicher::{MIB, gb};
 use eframe::egui;
 
 pub enum Dialog {
@@ -13,6 +14,7 @@ pub enum Dialog {
     /// mit dem Namen, der gerade getippt wird
     NeuesProfil(String),
     ProfilLoeschen,
+    DownloadVerwerfen,
 }
 
 impl App {
@@ -26,6 +28,7 @@ impl App {
                 Dialog::PasstNicht { kontext } => self.passt_nicht(ui, kontext),
                 Dialog::NeuesProfil(name) => self.neues_profil(ui, name),
                 Dialog::ProfilLoeschen => self.profil_loeschen(ui),
+                Dialog::DownloadVerwerfen => self.download_verwerfen(ui),
             }
         });
         if !antwort.should_close() {
@@ -109,6 +112,23 @@ impl App {
             }
             let abbrechen = knopf(ui, true, None, "Abbrechen").clicked();
             (!abbrechen).then_some(Dialog::ProfilLoeschen)
+        })
+        .inner
+    }
+
+    fn download_verwerfen(&mut self, ui: &mut egui::Ui) -> Option<Dialog> {
+        let download = &self.bibliothek.download;
+        let geladen = download.stand()?.geladen as f64 / MIB;
+        titel_einfach(ui, "Download verwerfen");
+        ui.label(format!("Was davon schon da ist ({} GB), wird gelöscht.", gb(geladen)));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if hauptknopf(ui, true, symbol::PAPIERKORB, "Verwerfen").clicked() {
+                download.verwerfen();
+                return None;
+            }
+            let abbrechen = knopf(ui, true, None, "Abbrechen").clicked();
+            (!abbrechen).then_some(Dialog::DownloadVerwerfen)
         })
         .inner
     }

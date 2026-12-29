@@ -5,6 +5,7 @@ use crate::analyse::Analyse;
 use crate::gguf::Gguf;
 use crate::system;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -126,32 +127,21 @@ pub fn bibliothek_durchsuchen(bekannt: &[Modell]) -> Vec<PathBuf> {
     gefunden.retain(|p| {
         let name = system::name_klein(p);
         name.ends_with(".gguf")
-            && !name.starts_with("mmproj")
+            && !name.contains("mmproj")
             && !name.contains("engram")
             && !folgeteil.is_match(&name)
             && !bekannte.contains(&p.to_string_lossy().to_lowercase())
-            && ist_sprachmodell(p)
+            && Gguf::einzeln(p).is_ok_and(|g| g.ist_sprachmodell())
     });
     gefunden.sort();
     gefunden
 }
 
-/// Bildmodelle (Flux …), Text-Encoder, Embeddings und Reranker gibt es auch als GGUF; als Chat-Modell starten sie nicht
-fn ist_sprachmodell(pfad: &Path) -> bool {
-    let Ok(g) = Gguf::einzeln(pfad) else { return false };
-    let arch = g.architektur();
-    g.meta.contains_key("tokenizer.ggml.model")
-        && !g.meta.contains_key(&format!("{arch}.pooling_type"))
-        && !arch.contains("bert")
-        && !arch.starts_with("t5")
-}
-
-/// Neues Modell aus einer GGUF-Datei: id aus dem Dateinamen, mmproj im selben Ordner
+/// Neues Modell aus einer GGUF-Datei: id aus dem Dateinamen, mmproj im selben Ordner, Sampling vom Hersteller
 pub fn modell_aus_datei(pfad: &Path, vorhandene: &[Modell]) -> Modell {
     let stamm = pfad.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let name = regex::Regex::new(r"-00001-of-\d{5}$").unwrap().replace(&stamm, "").into_owned();
-    let ordner = pfad.parent().unwrap_or(Path::new("."));
-    let mmproj = system::dateien_in(ordner).find(|p| system::name_klein(p).starts_with("mmproj"));
+    let mmproj = bildteil_in(pfad.parent().unwrap_or(Path::new(".")));
     let mut m = Modell {
         id: freie_id(&name.to_lowercase().replace([' ', '.'], "-"), vorhandene),
         name,
@@ -160,12 +150,31 @@ pub fn modell_aus_datei(pfad: &Path, vorhandene: &[Modell]) -> Modell {
         kontext: std_kontext(),
         ..Modell::default()
     };
-    if let Ok(a) = Analyse::lesen(&m)
-        && a.kontext_max > 0
-    {
-        m.kontext = m.kontext.min(a.kontext_max);
+    if let Ok(a) = Analyse::lesen(&m) {
+        if a.kontext_max > 0 {
+            m.kontext = m.kontext.min(a.kontext_max);
+        }
+        m.sampling = a.empfehlung;
     }
     m
+}
+
+/// Datei, mit der ein Modell in diesem Ordner Bilder versteht (mmproj)
+pub fn bildteil_in(ordner: &Path) -> Option<PathBuf> {
+    system::dateien_in(ordner).find(|p| system::name_klein(p).contains("mmproj") && system::name_klein(p).ends_with(".gguf"))
+}
+
+/// Ordner fuer neu geladene Modelle: neben den vorhandenen, wenn die in einem Unterordner des Modellordners liegen
+pub fn ablage_fuer_neue(vorhandene: &[Modell]) -> PathBuf {
+    let wurzel = modell_ordner();
+    let mut anzahl: BTreeMap<&Path, usize> = BTreeMap::new();
+    // jedes Modell hat meist seinen eigenen Ordner, gesucht ist der darueber
+    for m in vorhandene {
+        if let Some(o) = Path::new(&m.datei).parent().and_then(Path::parent).filter(|o| o.starts_with(&wurzel)) {
+            *anzahl.entry(o).or_default() += 1;
+        }
+    }
+    anzahl.into_iter().max_by_key(|(_, n)| *n).map_or(wurzel.clone(), |(o, _)| o.to_path_buf())
 }
 
 /// Gleicher Dateiname in zwei Ordnern: die zweite id bekommt eine Nummer

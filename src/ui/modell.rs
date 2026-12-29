@@ -6,7 +6,7 @@ use super::elemente::*;
 use super::hilfe;
 use crate::analyse::{Analyse, engram_waehlen};
 use crate::kern::{Befehl, Zustand};
-use crate::konfig::{self, Modell, Profil};
+use crate::konfig::{self, Empfehlung, Modell, Profil};
 use crate::plan::{Ampel, Modus, Plan};
 use crate::speicher::gb;
 use crate::{litellm, llamacpp, startbefehl, weiche};
@@ -19,7 +19,7 @@ impl App {
         }
         let Some(modell) = self.modell().cloned() else {
             self.einrichtung_offen = true;
-            return;
+            return self.modelle_suchen();
         };
         if self.fehlend.contains(&modell.id) {
             return self.datei_fehlt(ui, &modell);
@@ -38,7 +38,7 @@ impl App {
             wichtiges(ui, p, analyse, extras);
             klappkarte(ui, "Weitere Einstellungen", "", false, |ui| {
                 laden(ui, p, analyse);
-                sampling(ui, p, &modell);
+                sampling(ui, p, modell.sampling.as_ref().or(analyse.and_then(|a| a.empfehlung.as_ref())));
                 if let Some(a) = analyse.filter(|a| !a.engramme.is_empty()) {
                     engram(ui, p, a);
                 }
@@ -56,7 +56,7 @@ impl App {
         ui.heading(modell.anzeige());
         meldung(ui, Ton::Warnung, "Die Datei ist nicht mehr da:");
         ui.label(fest(&modell.datei));
-        let text = "Verschoben? Unter „Modelle suchen“ findet Llama Control sie wieder, wenn sie im Modellordner liegt. \
+        let text = "Verschoben? Unter „Modelle hinzufügen“ findet Llama Control sie wieder, wenn sie im Modellordner liegt. \
                     Gelöscht? Dann nimm das Modell aus der Liste.";
         hinweis(ui, text);
         ui.add_space(8.0);
@@ -178,8 +178,17 @@ impl App {
             if symbolknopf(ui, self.profile.len() > 1, symbol::PAPIERKORB, "Profil löschen").clicked() {
                 self.dialog = Some(Dialog::ProfilLoeschen);
             }
+            let geaendert = self.profil != self.profil_gespeichert;
+            let laeuft = !self.vergleich.vergleich.vorgang.frei();
+            // gemessen wird, was gespeichert ist
+            if laeuft || (self.profile.len() > 1 && !geaendert) {
+                let hilfe = "misst, wie schnell jedes Profil ist und wie viel Speicher es braucht";
+                if knopf(ui, true, None, if laeuft { "Vergleich läuft …" } else { "Vergleichen" }).on_hover_text(hilfe).clicked() {
+                    self.vergleich_oeffnen();
+                }
+            }
             // nur zeigen, wenn es etwas zu tun gibt
-            if self.profil != self.profil_gespeichert {
+            if geaendert {
                 ui.add_space(8.0);
                 punkt(ui, Ton::Warnung);
                 hinweis(ui, "geändert");
@@ -398,10 +407,10 @@ fn experten_cache(ui: &mut egui::Ui, p: &mut Profil, experten_mib: u32) {
     });
 }
 
-fn sampling(ui: &mut egui::Ui, p: &mut Profil, modell: &Modell) {
+fn sampling(ui: &mut egui::Ui, p: &mut Profil, empfehlung: Option<&Empfehlung>) {
     abschnitt(ui, "Antwortverhalten");
     ui.horizontal(|ui| {
-        if let Some(e) = &modell.sampling {
+        if let Some(e) = empfehlung {
             rechts(ui, |ui| {
                 if knopf(ui, true, None, "Empfehlung übernehmen").on_hover_text(e.kurz()).clicked() {
                     e.anwenden(&mut p.parameter);

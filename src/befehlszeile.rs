@@ -1,10 +1,11 @@
-//! Aufrufe ohne Fenster: `--mcp`, `--websuche`, `--arbeitsordner <Ordner>`, `--bildwerkzeug <Port>`, `--plan [Modell-id]`, `--update-pruefen`. In Debug-Builds auch
-//! `--einrichten …` (Schritte der Einrichtung) und der Ersatz fuer llama-server (`attrappe`).
+//! Aufrufe ohne das Hauptfenster: `--mcp`, `--websuche`, `--arbeitsordner <Ordner>`, `--bildwerkzeug <Port>`,
+//! `--schnellchat`, `--plan [Modell-id]`, `--update-pruefen`. In Debug-Builds auch `--einrichten …` (Schritte der
+//! Einrichtung) und der Ersatz fuer llama-server (`attrappe`).
 
 use crate::analyse::Analyse;
 use crate::konfig::{self, Modell};
 use crate::speicher::{Speicher, gb};
-use crate::{arbeitsordner, bildwerkzeug, llamacpp, mcp, plan, startbefehl, websuche};
+use crate::{arbeitsordner, bildwerkzeug, llamacpp, mcp, plan, startbefehl, ui, websuche};
 use std::time::Instant;
 
 /// Fuehrt einen solchen Aufruf aus; false, wenn das Fenster gemeint ist
@@ -35,6 +36,8 @@ pub fn ausfuehren(argv: &[String]) -> bool {
         if let Some(ordner) = argv.get(i + 1) {
             arbeitsordner::lauf(ordner.as_ref(), stelle(arbeitsordner::VERLASSEN).is_some());
         }
+    } else if stelle("--schnellchat").is_some() {
+        let _ = ui::schnellchat::oeffnen();
     } else if stelle("--update-pruefen").is_some() {
         print!("{}", llamacpp::pruefen_text());
     } else if let Some(i) = stelle("--plan") {
@@ -102,11 +105,12 @@ fn plan_ausgeben(m: &Modell, a: &Analyse, ms: u128, speicher: &Speicher) {
     println!("  {}", startbefehl::als_text(&server, &startbefehl::bauen(m, a, &p, &plan, &konfig::einstellungen_laden())));
 }
 
-/// `--einrichten llama | llama-version <Build> | selbstupdate <Modell> <Profil> | modelle <Ordner> | litellm | litellm-version <Version> | comfy <Ordner> | entpacken <7z> <Ziel>`;
+/// `--einrichten llama | llama-version <Build> | selbstupdate <Modell> <Profil> | modelle <Ordner> | huggingface [Suchtext | anbieter/name] | vergleich <Modell-id> | litellm | litellm-version <Version> | comfy <Ordner> | entpacken <7z> <Ziel>`;
 /// mit LLAMA_CONTROL_DATEN in einem Testordner
 #[cfg(debug_assertions)]
 fn einrichten(a: &[String]) {
-    use crate::{comfy, kern, litellm, pakete, selbstupdate, startmodelle, vorgang::Vorgang};
+    use crate::modelldownload::{Download, Lage};
+    use crate::{comfy, fenster, huggingface, kern, litellm, pakete, selbstupdate, startmodelle, vergleich::Vergleich, vorgang::Vorgang};
     use std::path::Path;
     let z = kern::Geteilt::default();
     let angabe = |i: usize| Path::new(a.get(i).map_or("", String::as_str));
@@ -143,11 +147,59 @@ fn einrichten(a: &[String]) {
             Ok(d.modelle.len().to_string())
         }
         "startmodell" => {
-            let m = &startmodelle::ALLE[a.get(1).and_then(|n| n.parse().ok()).unwrap_or(0)];
-            let pfad = m.holen(v)?;
+            let download = Download::neu(z.clone(), konfig::daten_pfad("download.json"));
+            download.starten(startmodelle::ALLE[a.get(1).and_then(|n| n.parse().ok()).unwrap_or(0)].auftrag())?;
+            while let Some(s) = download.stand().filter(|s| s.lage != Lage::Fertig) {
+                if let Lage::Angehalten(grund) = s.lage {
+                    return Err(grund.unwrap_or_default());
+                }
+                println!("{}", s.text());
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            let fertig = download.abholen().ok_or("nicht geladen")?;
             let mut d = konfig::modelle_laden();
-            d.modelle.push(m.eintrag(&pfad, &d.modelle));
-            konfig::modelle_speichern(&d).map(|()| pfad.display().to_string())
+            d.modelle.push(fertig.eintrag(&d.modelle));
+            konfig::modelle_speichern(&d).map(|()| fertig.modell().display().to_string())
+        }
+        // Suchergebnisse oder die Fassungen eines Modells, und wie sie auf diesen PC passen; laedt nichts
+        "huggingface" => {
+            let text = a.get(1).map_or("", String::as_str);
+            if !text.contains('/') {
+                let treffer = huggingface::suchen(text)?;
+                treffer.iter().for_each(|t| println!("{t:?}"));
+                return Ok(treffer.len().to_string());
+            }
+            let p = huggingface::projekt(text)?;
+            let s = Speicher::jetzt().an_gewoehnlichen_tagen();
+            let eignung: Vec<_> = p.fassungen.iter().map(|f| plan::eignung(&f.analyse, &s)).collect();
+            for (f, e) in p.fassungen.iter().zip(&eignung) {
+                let (dicht, experten, engram) = (gb(f.analyse.dicht_mib), gb(f.analyse.experten_mib), gb(f.analyse.ple_mib));
+                println!("{:24} {:>6} GB (dicht {dicht}, Experten {experten}, Engram {engram}) {e:?}", f.name, gb(f.mib()));
+            }
+            println!("Lizenz {}, Bildteil {:?}, llama.cpp zu alt: {}", p.lizenz, p.bildteil, p.llama_zu_alt);
+            Ok(format!("{:?}", huggingface::empfohlen(&p.fassungen, &eignung, s.gpu_gesamt > 0.0).map(|i| &p.fassungen[i].name)))
+        }
+        // alle Profile dieses Modells mit dem echten llama-server messen
+        "vergleich" => {
+            let modell = konfig::modell_finden(a.get(1).map_or("", String::as_str))?;
+            let (zustand, kern) = kern::starten(fenster::Fenster::neu().0);
+            let vergleich = Vergleich::neu(zustand.clone(), kern.clone(), konfig::daten_pfad("vergleiche.json"));
+            let profile = konfig::profile_liste(&modell).iter().map(|n| konfig::profil_laden(&modell, n)).collect();
+            vergleich.starten(&modell, profile);
+            let mut zuletzt = String::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let stand = vergleich.vorgang.stand();
+                if let Some(ergebnis) = stand.ergebnis {
+                    zustand.lesen().protokoll.iter().for_each(|zeile| println!("  {}", zeile.ohne_tag()));
+                    let _ = kern.beenden().recv();
+                    return ergebnis;
+                }
+                if let Some(text) = stand.arbeit.filter(|t| *t != zuletzt) {
+                    println!("{text}");
+                    zuletzt = text;
+                }
+            }
         }
         "litellm" => litellm::einrichten(v, &z),
         "litellm-version" => litellm::installieren(&a[1], &z),
@@ -165,6 +217,6 @@ fn einrichten(a: &[String]) {
         x => Err(format!("unbekannt: {x}")),
     });
     println!("{ergebnis:?}");
-    z.lesen().protokoll.iter().for_each(|(zeile, _)| println!("  {zeile}"));
+    z.lesen().protokoll.iter().for_each(|zeile| println!("  {}", zeile.ohne_tag()));
     litellm::stoppen();
 }

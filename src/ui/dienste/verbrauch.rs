@@ -24,9 +24,9 @@ impl Dienste {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 48.0;
                 let g = &u.gesamt;
-                kennzahl(ui, "Token", &kurz(g.token()));
-                kennzahl(ui, "davon Eingabe", &kurz(g.eingabe));
-                kennzahl(ui, "davon Ausgabe", &kurz(g.ausgabe));
+                kennzahl(ui, "Token", &kurzzahl(g.token()));
+                kennzahl(ui, "davon Eingabe", &kurzzahl(g.eingabe));
+                kennzahl(ui, "davon Ausgabe", &kurzzahl(g.ausgabe));
                 kennzahl(ui, "Anfragen", &tausender(g.anfragen));
                 if g.fehler > 0 {
                     kennzahl(ui, "fehlgeschlagen", &tausender(g.fehler));
@@ -89,7 +89,7 @@ fn saeulen_zeichnen(ui: &mut egui::Ui, werte: &[(String, Zahlen)]) {
     for anteil in [0.0, 0.5, 1.0] {
         let y = egui::lerp(flaeche.bottom()..=flaeche.top(), anteil);
         p.hline(flaeche.x_range(), y, egui::Stroke::new(1.0, f.linie));
-        let text = kurz((max as f64 * anteil as f64) as u64);
+        let text = kurzzahl((max as f64 * anteil as f64) as u64);
         p.text(egui::pos2(flaeche.left() - 10.0, y), egui::Align2::RIGHT_CENTER, text, schrift.clone(), f.text_leise);
     }
     let schritt = flaeche.width() / werte.len() as f32;
@@ -139,7 +139,7 @@ fn je_modell(ui: &mut egui::Ui, u: &Uebersicht) {
                     ui.painter().rect_filled(egui::Rect::from_min_size(bahn.min, Vec2::new(w.max(4.0), 8.0)), 4.0, f.akzent);
                 }
                 let zelle = |ui: &mut egui::Ui, n: u64| {
-                    ui.label(if n == 0 { "–".into() } else { kurz(n) }).on_hover_text(tausender(n));
+                    ui.label(if n == 0 { "–".into() } else { kurzzahl(n) }).on_hover_text(tausender(n));
                 };
                 zelle(ui, z.token());
                 zelle(ui, z.eingabe);
@@ -154,32 +154,6 @@ fn je_modell(ui: &mut egui::Ui, u: &Uebersicht) {
             }
         });
     });
-}
-
-/// 1234567 -> „1,2 Mio.“
-fn kurz(n: u64) -> String {
-    let (teiler, einheit) = match n {
-        0..1_000 => return n.to_string(),
-        1_000..999_500 => (1e3, "Tsd."),
-        999_500..999_500_000 => (1e6, "Mio."),
-        _ => (1e9, "Mrd."),
-    };
-    let x = n as f64 / teiler;
-    let zahl = if x < 10.0 || teiler > 1e3 { format!("{x:.1}") } else { format!("{x:.0}") };
-    format!("{} {einheit}", zahl.trim_end_matches(".0").replace('.', ","))
-}
-
-/// 1234567 -> „1.234.567“
-fn tausender(n: u64) -> String {
-    let z = n.to_string();
-    let mut aus = String::new();
-    for (i, c) in z.chars().enumerate() {
-        if i > 0 && (z.len() - i).is_multiple_of(3) {
-            aus.push('.');
-        }
-        aus.push(c);
-    }
-    aus
 }
 
 /// Naechste glatte Zahl als oberes Ende der Achse, knapp ueber dem groessten Wert
@@ -198,21 +172,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zahlen_lesbar() {
-        for (n, soll) in [
-            (0, "0"),
-            (999, "999"),
-            (1_000, "1 Tsd."),
-            (1_250, "1,2 Tsd."),
-            (45_300, "45 Tsd."),
-            (1_000_000, "1 Mio."),
-            (1_260_000, "1,3 Mio."),
-            (2_500_000_000, "2,5 Mrd."),
-        ] {
-            assert_eq!(kurz(n), soll, "{n}");
-        }
-        assert_eq!(tausender(1_234_567), "1.234.567");
-        assert_eq!(tausender(12), "12");
+    fn achse_endet_glatt() {
         assert_eq!(runde_obergrenze(0), 10);
         assert_eq!(runde_obergrenze(61_000), 80_000);
         assert_eq!(runde_obergrenze(100_000), 100_000);

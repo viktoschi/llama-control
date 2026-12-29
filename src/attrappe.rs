@@ -34,7 +34,8 @@ pub fn lauf(argv: &[String]) {
                 let antwort = json!({"role": "assistant", "content": format!("Hier ist {alias}")});
                 let a = json!({"id": "x", "object": "chat.completion", "created": 1, "model": alias,
                     "choices": [{"index": 0, "finish_reason": "stop", "message": antwort}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}});
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+                    "timings": {"prompt_n": 10, "prompt_per_second": 800.0, "predicted_n": 4, "predicted_per_second": 40.0}});
                 (200, a.to_string())
             }
             _ => (404, String::new()),

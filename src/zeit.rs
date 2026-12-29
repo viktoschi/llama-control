@@ -11,10 +11,10 @@ fn ortszeit() -> SYSTEMTIME {
     }
 }
 
-/// HH:MM:SS
-pub fn uhrzeit() -> String {
+/// JJJJ-MM-TT HH:MM:SS
+pub fn jetzt() -> String {
     let t = ortszeit();
-    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
 /// TT.MM.JJJJ HH:MM
@@ -23,10 +23,21 @@ pub fn datum_uhrzeit() -> String {
     format!("{:02}.{:02}.{} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute)
 }
 
+/// TT.MM.JJJJ aus JJJJ-MM-TT
+pub fn deutsch(datum: &str) -> String {
+    datum.split('-').rev().collect::<Vec<_>>().join(".")
+}
+
 /// JJJJ-MM-TT
 pub fn heute() -> String {
     let t = ortszeit();
     format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+/// „8 Std. 5 Min.“ oder „12 Min.“
+pub fn dauer(d: std::time::Duration) -> String {
+    let minuten = d.as_secs() / 60;
+    if minuten < 60 { format!("{minuten} Min.") } else { format!("{} Std. {} Min.", minuten / 60, minuten % 60) }
 }
 
 /// Sekunden seit 1970
@@ -68,7 +79,16 @@ pub fn datum(tage: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{datum, tage_seit_1970};
+    use super::{datum, dauer, heute, jetzt, tage_seit_1970};
+    use std::time::Duration;
+
+    #[test]
+    fn texte() {
+        assert_eq!(dauer(Duration::from_secs(12 * 60 + 59)), "12 Min.");
+        assert_eq!(dauer(Duration::from_secs(8 * 3600 + 300)), "8 Std. 5 Min.");
+        assert_eq!(jetzt().len(), 19);
+        assert!(jetzt().starts_with(&heute()));
+    }
 
     #[test]
     fn tage() {

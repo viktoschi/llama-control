@@ -5,6 +5,7 @@
 use super::{App, MIN_BREITE};
 use crate::comfy::{self, BildEinstellungen};
 use crate::gguf::tests::{beispiel, embedding};
+use crate::huggingface::tests::nachgebaut;
 use crate::kern::{Befehl, Geteilt, Steuerung};
 use crate::konfig;
 use crate::litellm;
@@ -18,9 +19,13 @@ fn bedienen() {
     let _ = std::fs::remove_dir_all(&eigener);
     // lange Pfade duerfen keine Knoepfe aus dem Fenster schieben
     let ordner = eigener.join("Ein ziemlich langer Ordnername, wie ihn manche haben").join("und noch einer darunter");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let adresse = format!("http://{}", server.server_addr().to_ip().unwrap());
+    std::thread::spawn(move || nachgebaut(server));
     let test = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["ui::klicktest::im_eigenen_prozess", "--exact", "--ignored", "--nocapture"])
         .env("LLAMA_CONTROL_DATEN", &ordner)
+        .env("LLAMA_TEST_HUGGINGFACE", adresse)
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&eigener);
@@ -35,7 +40,10 @@ fn im_eigenen_prozess() {
     assert!(ordner.starts_with(std::env::temp_dir()));
     let mut p = Probe::neu(&ordner);
     erster_start(&mut p, &ordner);
+    modelle_hinzufuegen(&mut p, &ordner);
+    download_unterbrechen(&mut p, &ordner);
     profile(&mut p, &ordner);
+    vergleichen(&mut p);
     verschobene_dateien(&mut p, &ordner);
     hilfsmodelle(&mut p, &ordner);
     starten_und_wechseln(&mut p);
@@ -51,7 +59,6 @@ fn erster_start(p: &mut Probe, ordner: &Path) {
     p.klick("Los geht’s");
     assert!(p.sichtbar("Willkommen bei Llama Control"), "ohne Modell geht es nicht weiter");
     assert!(p.sichtbar("MiniCPM5 1B (0,7 GB)") && p.sichtbar("MiniCPM5 2B (1,6 GB)"));
-    p.klick("Modelle suchen");
     p.klick("2 übernehmen");
     let ids: Vec<String> = konfig::modelle_laden().modelle.into_iter().map(|m| m.id).collect();
     assert_eq!(ids, ["alpha", "beta"]);
@@ -60,23 +67,84 @@ fn erster_start(p: &mut Probe, ordner: &Path) {
 
     // spaeter kommt noch eins dazu; gefunden heisst noch nicht uebernommen
     std::fs::write(ordner.join("modelle").join("gamma.gguf"), beispiel()).unwrap();
-    p.klick("Modelle suchen");
-    assert!(p.sichtbar("Neue Modelle"));
+    p.klick("Modelle hinzufügen");
+    assert!(p.sichtbar("Auf diesem PC") && p.sichtbar("0 übernehmen") && !p.sichtbar("Speicherplan"));
     p.klick("gamma.gguf");
     p.klick("1 übernehmen");
-    assert!(!p.sichtbar("Neue Modelle"));
     assert_eq!(konfig::modelle_laden().modelle.len(), 3);
+    p.warten_auf("Speicherplan");
+    assert!(!p.sichtbar("Auf diesem PC") && p.app.modell().unwrap().id == "gamma", "das neue ist zu sehen");
+}
 
-    // ein Startmodell ist fertig geladen; danach wieder weg, die uebrigen Schritte zaehlen drei
-    let pfad = ordner.join("modelle").join("MiniCPM5-1B-Q4_K_M.gguf");
-    std::fs::write(&pfad, beispiel()).unwrap();
-    *p.app.geladen.lock().unwrap() = Some((0, pfad.clone()));
+/// Bei einem nachgebauten Hugging Face suchen, ansehen und herunterladen
+fn modelle_hinzufuegen(p: &mut Probe, ordner: &Path) {
+    p.klick("Modelle hinzufügen");
+    assert!(p.sichtbar("Keine neuen Modelle in diesem Ordner.") && p.sichtbar("MiniCPM5 1B (0,7 GB)"));
+    p.klick("Beliebte zeigen");
+    p.warten_auf("Winzig-GGUF");
+    assert!(p.sichtbar("test · 1,3 Mio. Downloads · 28.12.2026") && p.sichtbar("etwa 0,5 GB") && p.sichtbar("nur mit Konto"));
+    p.klick("Name oder Link, etwa „gemma 4“");
+    p.tippen("nichts");
+    p.taste(Key::Enter);
+    p.warten_auf("Nichts gefunden. Versuch es mit weniger oder mit englischen Wörtern.");
+    p.klick("nichts");
+    p.taste(Key::End);
+    (0..6).for_each(|_| p.taste(Key::Backspace));
+    assert!(p.sichtbar("MiniCPM5 1B (0,7 GB)"), "leeres Feld: wieder wie am Anfang");
+    p.klick("Beliebte zeigen");
+    p.warten_auf("Nur-mit-Konto-GGUF");
+    p.klick("Nur-mit-Konto-GGUF");
+    p.warten_bis("nur mit einem Konto", |p| p.mit_text("Dieses Modell gibt es nur mit einem Konto"));
+    p.klick("Zurück zur Suche");
+    p.klick("Winzig-GGUF");
+    p.warten_auf("passt ganz auf die Grafikkarte");
+    assert!(p.sichtbar("Q4_K_M · 0,0 GB") && p.sichtbar("test · Lizenz mit · Kontext bis 256K · versteht Bilder"));
+    p.klick("Alle Fassungen");
+    assert!(p.sichtbar("Q4_K_M herunterladen"));
+    p.klick("Herunterladen");
+    p.warten_auf("Winzig-Q4_K_M ist geladen und steht in der Liste.");
+    assert!(p.sichtbar("Steht schon in der Liste.") && !ordner.join("download.json").exists());
+    p.klick("Anzeigen");
+    let neu = p.app.modell().unwrap().clone();
+    assert_eq!(
+        (neu.id.as_str(), neu.datei.as_str()),
+        ("winzig-q4_k_m", ordner.join(r"modelle\Winzig-GGUF\Winzig-Q4_K_M.gguf").to_str().unwrap())
+    );
+    assert!(neu.mmproj.unwrap().ends_with("mmproj-F16.gguf") && !p.sichtbar("Auf diesem PC"));
+    p.klick("Modelle hinzufügen");
+    assert!(p.sichtbar("Keine neuen Modelle in diesem Ordner."));
+    p.klick("Schließen");
+
+    // danach wieder weg, die uebrigen Schritte zaehlen drei Modelle
+    std::fs::remove_dir_all(ordner.join("modelle").join("Winzig-GGUF")).unwrap();
+    p.app.modelle_entfernen(&[neu.id]);
     p.ruhe();
-    let neu = konfig::modelle_laden().modelle.pop().unwrap();
-    assert_eq!((neu.name.as_str(), neu.sampling.unwrap().min_p), ("MiniCPM5 1B", 0.0));
-    p.app.daten.modelle.pop();
-    konfig::modelle_speichern(&p.app.daten).unwrap();
-    std::fs::remove_file(pfad).unwrap();
+}
+
+/// Ein Download laesst sich anhalten, fortsetzen und verwerfen
+fn download_unterbrechen(p: &mut Probe, ordner: &Path) {
+    let merkzettel = ordner.join("download.json");
+    let halbe = ordner.join(r"modelle\Langsam-GGUF\Langsam-Q4_K_M.gguf.teil");
+    p.klick("Modelle hinzufügen");
+    p.klick("Zurück zur Suche");
+    p.klick("Langsam-GGUF");
+    p.warten_auf("Herunterladen");
+    p.klick("Herunterladen");
+    for knopf in ["Anhalten", "Weiterladen", "Anhalten"] {
+        p.warten_auf(knopf);
+        assert!(merkzettel.exists());
+        p.klick(knopf);
+    }
+    p.warten_auf("Weiterladen");
+    assert!(halbe.exists() && p.app.modell().unwrap().id != "langsam-q4_k_m");
+    p.klick("Verwerfen");
+    assert!(p.mit_text("Was davon schon da ist"));
+    p.klick("Abbrechen");
+    assert!(halbe.exists() && p.sichtbar("Weiterladen"));
+    p.klick("Verwerfen");
+    p.klick("Verwerfen");
+    assert!(!halbe.parent().unwrap().exists() && !merkzettel.exists() && !p.sichtbar("Weiterladen"));
+    p.klick("Schließen");
 }
 
 fn profile(p: &mut Probe, ordner: &Path) {
@@ -133,6 +201,39 @@ fn profile(p: &mut Probe, ordner: &Path) {
     assert!(!p.sichtbar("Anlegen"));
 }
 
+/// Zwei Profile messen lassen; den Kern gibt es hier nicht, also bekommt er nur die Befehle
+fn vergleichen(p: &mut Probe) {
+    p.klick("alpha");
+    p.klick_liste("Kurz", "Standard");
+    p.klick("Vergleichen");
+    assert!(p.sichtbar("Profile vergleichen") && !p.sichtbar("Speicherplan"));
+    assert!(p.sichtbar("2 Profile messen") && p.finden("noch nicht gemessen").len() >= 2);
+    p.klick("Standard");
+    p.klick("Kurz");
+    assert!(p.sichtbar("0 Profile messen"));
+    p.klick("Kurz");
+    p.klick("1 Profil messen");
+    let mut befehl = || {
+        let befehl = std::cell::RefCell::new(None);
+        p.warten_bis("der nächste Befehl", |p| {
+            let neu = p.befehl();
+            let da = neu.is_some();
+            *befehl.borrow_mut() = neu;
+            da
+        });
+        befehl.into_inner().unwrap()
+    };
+    assert!(matches!(befehl(), Befehl::Probe { modell, profil } if modell == "alpha" && profil.name == "Kurz"));
+    assert!(matches!(befehl(), Befehl::Stopp), "vorher lief nichts");
+    p.warten_auf("1 Profil messen");
+    assert!(p.sichtbar("Zeitüberschreitung in der Steuerung.") && p.sichtbar("noch nicht gemessen"), "der Grund steht in der Zeile");
+    p.klick("Profil „Kurz“ öffnen");
+    assert!(p.sichtbar("Speicherplan") && p.app.profil.name == "Kurz");
+    p.klick("Vergleichen");
+    p.klick("Schließen");
+    assert!(p.sichtbar("Speicherplan"));
+}
+
 /// Verschobene Dateien zieht die Liste nach, geloeschte lassen sich herausnehmen
 fn verschobene_dateien(p: &mut Probe, ordner: &Path) {
     let modelle = ordner.join("modelle");
@@ -172,9 +273,8 @@ fn hilfsmodelle(p: &mut Probe, ordner: &Path) {
     p.ruhe();
     p.klick("sucher");
     assert!(p.mit_text("Adresse für Programme") && p.mit_text("gestoppt") && !p.mit_text("Speicherplan"));
-    p.klick("Modelle suchen");
+    p.klick("Modelle hinzufügen");
     assert!(!p.mit_text("sucher.gguf"), "kein Sprachmodell");
-    p.klick("Schließen");
     p.klick("alpha");
     assert!(p.mit_text("Speicherplan") && !p.mit_text("Adresse für Programme"));
     std::fs::remove_file(datei).unwrap();
@@ -264,6 +364,26 @@ fn einstellungen(p: &mut Probe) {
     assert!(e.agent && !e.agent_verlassen, "nach dem Ausschalten muss der Haken neu gesetzt werden");
     p.klick("Bei Anfragen laden");
     assert!(!konfig::einstellungen_laden().auto_wechsel);
+    assert!(!p.sichtbar("Tastenkombination"), "der Schnellchat ist erst einmal aus");
+    p.klick("Aus jedem Programm mit einer Tastenkombination öffnen");
+    p.klick_liste("Alt + Leertaste", "Strg + Leertaste");
+    let e = konfig::einstellungen_laden();
+    assert_eq!((e.schnellchat, e.schnellchat_taste.as_str()), (true, "strg"));
+
+    p.klick("Programme anschließen");
+    assert!(p.mit_text("$env:ANTHROPIC_BASE_URL") && !p.mit_text("Das Profil"));
+    let beta = konfig::modell_finden("beta").unwrap();
+    konfig::profil_speichern(&beta, &konfig::Profil { kontext: 8192, ..konfig::profil_laden(&beta, "Standard") }).unwrap();
+    p.ruhe();
+    assert!(p.mit_text("Das Profil „Standard“ hat nur 8K Kontext"));
+    konfig::profil_loeschen(&beta, "Standard").unwrap();
+    p.klick("Codex");
+    p.klick_liste("beta", "alpha");
+    p.klick("Kopieren");
+    assert!(p.kopiert.contains("model = \"alpha\"") && p.sichtbar("In die Zwischenablage kopiert"), "{}", p.kopiert);
+    p.klick("Andere");
+    p.klick("Kopieren");
+    assert_eq!(p.kopiert, "http://127.0.0.1:8098/v1");
 }
 
 fn litellm_formulare(p: &mut Probe, ordner: &Path) {
@@ -371,6 +491,8 @@ struct Probe {
     befehle: Box<dyn Fn() -> Option<Befehl>>,
     /// alles, was gerade zu sehen ist
     knoten: Vec<Node>,
+    /// zuletzt in die Zwischenablage gelegt
+    kopiert: String,
     zeit: f64,
 }
 
@@ -392,7 +514,7 @@ impl Probe {
         let (_, wuensche) = std::sync::mpsc::channel();
         let z = Geteilt::default();
         let app = App::neu(&ctx, z.clone(), steuerung, crate::fenster::Fenster::neu().0, wuensche, false);
-        let mut p = Probe { ctx, app, z, befehle: Box::new(befehle), knoten: Vec::new(), zeit: 0.0 };
+        let mut p = Probe { ctx, app, z, befehle: Box::new(befehle), knoten: Vec::new(), kopiert: String::new(), zeit: 0.0 };
         p.speicher(20_000.0);
         p
     }
@@ -417,6 +539,11 @@ impl Probe {
         self.app.vorbereiten(&self.ctx);
         let mut aus = self.ctx.run_ui(eingabe, |ui| self.app.zeichnen(ui));
         aus.textures_delta.clear(); // malt hier niemand
+        for befehl in &aus.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = befehl {
+                self.kopiert.clone_from(text);
+            }
+        }
         self.knoten = aus.platform_output.accesskit_update.unwrap().nodes.into_iter().map(|(_, k)| k).collect();
     }
 
@@ -500,9 +627,13 @@ impl Probe {
     }
 
     fn warten_auf(&mut self, name: &str) {
+        self.warten_bis(name, |p| p.sichtbar(name));
+    }
+
+    fn warten_bis(&mut self, was: &str, da: impl Fn(&Probe) -> bool) {
         let beginn = Instant::now();
-        while !self.sichtbar(name) {
-            assert!(beginn.elapsed() < Duration::from_secs(20), "„{name}“ erscheint nicht");
+        while !da(self) {
+            assert!(beginn.elapsed() < Duration::from_secs(20), "„{was}“ erscheint nicht");
             std::thread::sleep(Duration::from_millis(50));
             self.ruhe();
         }

@@ -15,8 +15,8 @@ use crate::prozess::{Anlauf, Dienstprozess};
 use crate::{konfig, system, threads, weiche};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 static PROZESS: Dienstprozess = Dienstprozess::neu();

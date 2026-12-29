@@ -7,7 +7,9 @@
 use crate::analyse::Analyse;
 use crate::fenster::Fenster;
 use crate::konfig::{self, Modell, Profil};
-use crate::plan::{self, Messung};
+use crate::plan::{self, Ampel, Messung};
+pub use crate::protokoll::Art;
+use crate::protokoll::{self, Zeile};
 use crate::speicher::{self, Speicher, gb};
 use crate::vorgang::Ergebnis;
 use crate::{felder, llamacpp, netz, prozess, startbefehl, system, threads, weiche, zeit};
@@ -19,15 +21,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- Zustand
-
-/// Bedeutung einer Protokollzeile
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Art {
-    Info,
-    Ok,
-    Warn,
-    Fehler,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct Zustand {
@@ -41,7 +34,9 @@ pub struct Zustand {
     pub modell_id: Option<String>,
     pub modell_name: Option<String>,
     /// Modell und Profil, wenn der laufende llama-server von hier gestartet wurde
-    pub eigen: Option<(String, String)>,
+    pub eigen: Option<(String, Profil)>,
+    /// so viele Befehle hat der Kern schon ausgefuehrt; daran merkt der Vergleich, dass jemand dazwischenkommt
+    pub befehle: u64,
     /// beim Laden: Prozent und vergangene Sekunden
     pub fortschritt: u8,
     pub sekunden: u64,
@@ -54,7 +49,7 @@ pub struct Zustand {
     pub tok_ausgabe: f64,
     /// Sekunden, bis das unbenutzte Modell entladen wird (None = wird es nicht)
     pub entladen_in: Option<u64>,
-    pub protokoll: VecDeque<(String, Art)>,
+    pub protokoll: VecDeque<Zeile>,
     /// letzter Aufruf von llama-server
     pub befehl: String,
     pub api_meldung: Option<String>,
@@ -66,9 +61,10 @@ pub struct Zustand {
 }
 
 impl Zustand {
-    pub fn log(&mut self, text: impl Into<String>, art: Art) {
-        self.protokoll.push_back((format!("{}  {}", zeit::uhrzeit(), text.into()), art));
-        while self.protokoll.len() > 400 {
+    /// Zeile im Fenster; in die Datei schreibt `Geteilt::log`
+    pub fn zeile(&mut self, zeile: Zeile) {
+        self.protokoll.push_back(zeile);
+        while self.protokoll.len() > protokoll::ZEILEN {
             self.protokoll.pop_front();
         }
         self.stand += 1;
@@ -99,9 +95,11 @@ impl Geteilt {
         aendern(&mut threads::sperren(&self.0));
     }
 
-    /// Zeile ins Protokoll
+    /// Zeile ins Protokoll, im Fenster und in der Datei
     pub fn log(&self, text: impl Into<String>, art: Art) {
-        self.aendern(|z| z.log(text, art));
+        let zeile = Zeile::neu(&text.into(), art);
+        protokoll::schreiben(&zeile);
+        self.aendern(|z| z.zeile(zeile));
     }
 }
 
@@ -120,6 +118,11 @@ pub enum Befehl {
     Wechsel {
         modell: String,
         profil: Option<Profil>,
+    },
+    /// wie Wechsel, aber nur zum Messen: gilt nicht als zuletzt benutzt und startet nur, wenn es passt
+    Probe {
+        modell: String,
+        profil: Profil,
     },
     Ende,
 }
@@ -158,6 +161,19 @@ impl Steuerung {
     pub fn aufzeichnen() -> (Steuerung, impl Fn() -> Option<Befehl>) {
         let (tx, rx) = channel::<Auftrag>();
         (Steuerung(tx), move || rx.try_recv().ok().map(|a| a.befehl))
+    }
+
+    /// Statt des Kerns beantwortet diese Funktion die Befehle
+    #[cfg(test)]
+    pub fn nachgebaut(ausfuehren: impl Fn(Befehl) -> Ergebnis + Send + 'static) -> Steuerung {
+        let (tx, rx) = channel::<Auftrag>();
+        std::thread::spawn(move || {
+            for Auftrag { befehl, antwort } in rx {
+                let ergebnis = ausfuehren(befehl);
+                antwort.map(|a| a.send(ergebnis));
+            }
+        });
+        Steuerung(tx)
     }
 
     /// Ohne Kern dahinter, fuer die Bilder der Oberflaeche
@@ -199,7 +215,10 @@ pub fn log_pfad() -> PathBuf {
 pub fn starten(fenster: Fenster) -> (Geteilt, Steuerung) {
     let (tx, rx) = channel();
     let z = Geteilt::default();
-    z.aendern(|z| z.port = 8080);
+    z.aendern(|z| {
+        z.port = 8080;
+        z.protokoll = protokoll::fortsetzen();
+    });
     let mut kern = Kern {
         z: z.clone(),
         rx,
@@ -269,19 +288,21 @@ impl Kern {
 
     fn ausfuehren(&mut self, b: Befehl) -> Ergebnis {
         let ergebnis = match b {
-            Befehl::Start { modell, profil } => self.start(&modell, profil),
+            Befehl::Start { modell, profil } => self.start(&modell, profil, false),
             Befehl::Stopp => self.stopp(),
             Befehl::Neustart => self.neustart(),
-            Befehl::Wechsel { modell, profil } => self.wechsel(&modell, profil),
+            Befehl::Wechsel { modell, profil } => self.wechsel(&modell, profil, false),
+            Befehl::Probe { modell, profil } => self.wechsel(&modell, Some(profil), true),
             Befehl::Ende => self.server_beenden(),
         };
+        self.z.aendern(|z| z.befehle += 1);
         if let Err(e) = &ergebnis {
             self.log(e, Art::Fehler);
         }
         ergebnis
     }
 
-    fn start(&mut self, modell_id: &str, profil: Option<Profil>) -> Ergebnis {
+    fn start(&mut self, modell_id: &str, profil: Option<Profil>, probe: bool) -> Ergebnis {
         let modell = konfig::modell_finden(modell_id)?;
         let profil = profil.unwrap_or_else(|| konfig::profil_zuletzt(&modell));
         if let Some(pid) = system::port_pid(profil.port) {
@@ -299,10 +320,13 @@ impl Kern {
         // erst jetzt ist weg, was ComfyUI belegt hat; sonst fehlt es spaeter in der Messung des Modells
         self.gpu_basis = speicher.gpu_belegt;
         let plan = plan::planen(&modell, &analyse, &profil, plan::messungen_laden().get(modell_id), &speicher);
+        if probe && plan.ampel() == Ampel::Rot {
+            return Err("Passt nicht in den freien Speicher.".into());
+        }
         let argumente = startbefehl::bauen(&modell, &analyse, &profil, &plan, &konfig::einstellungen_laden());
         let text = startbefehl::als_text(&server, &argumente);
         self.log(format!("Starte {} ({}, Profil {})", modell.anzeige(), plan.modus, profil.name), Art::Ok);
-        self.log(&text, Art::Info);
+        self.log(startbefehl::ohne_schluessel(&text), Art::Info);
 
         let log = log_pfad();
         let _ = std::fs::create_dir_all(log.parent().unwrap_or(Path::new(".")));
@@ -316,10 +340,6 @@ impl Kern {
         self.log(format!("Prozess-PID {}", kind.id()), Art::Info);
 
         let meldung = format!("{} startet auf Port {}.", modell.anzeige(), profil.port);
-        konfig::einstellungen_aendern(|e| {
-            e.profil_je_modell.insert(modell.id.clone(), profil.name.clone());
-            e.modell = Some(modell.id.clone());
-        });
         self.z.aendern(|z| {
             z.befehl = text;
             z.port = profil.port;
@@ -327,8 +347,14 @@ impl Kern {
         self.kind = Some(kind);
         self.gestartet = Some(Instant::now());
         self.gemessen = false;
-        self.aktiv = Some((modell.id, profil));
-        self.zuletzt = self.aktiv.clone();
+        self.aktiv = Some((modell.id.clone(), profil.clone()));
+        if !probe {
+            konfig::einstellungen_aendern(|e| {
+                e.profil_je_modell.insert(modell.id.clone(), profil.name);
+                e.modell = Some(modell.id);
+            });
+            self.zuletzt = self.aktiv.clone();
+        }
         Ok(meldung)
     }
 
@@ -384,15 +410,15 @@ impl Kern {
     fn neustart(&mut self) -> Ergebnis {
         let ziel = self.aktiv.clone().or_else(|| self.zuletzt.clone());
         let (modell, profil) = ziel.ok_or("Kein Modell zum Neustarten bekannt.")?;
-        self.wechsel(&modell, Some(profil))
+        self.wechsel(&modell, Some(profil), false)
     }
 
-    fn wechsel(&mut self, modell: &str, profil: Option<Profil>) -> Ergebnis {
+    fn wechsel(&mut self, modell: &str, profil: Option<Profil>, probe: bool) -> Ergebnis {
         let port = self.port();
         self.stopp()?;
         for _ in 0..24 {
             if system::port_pid(port).is_none() {
-                return self.start(modell, profil);
+                return self.start(modell, profil, probe);
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -428,7 +454,7 @@ impl Kern {
         let modell_ram = pid.map_or(0.0, speicher::ram_von_prozess);
         let pid = pid.or_else(|| self.kind.as_ref().map(Child::id));
         let selbst = self.kind_laeuft();
-        let eigen = self.aktiv.as_ref().filter(|_| selbst).map(|(id, p)| (id.clone(), p.name.clone()));
+        let eigen = self.aktiv.clone().filter(|_| selbst);
         self.z.aendern(|z| {
             if (z.laeuft, z.bereit, z.schlaeft, &z.modell_id, z.fortschritt) != (laeuft, bereit, schlaeft, &modell_id, fortschritt) {
                 z.stand += 1;
@@ -626,7 +652,7 @@ mod tests {
         (0..450).for_each(|i| z.log(format!("Zeile {i}"), Art::Info));
         let z = z.lesen();
         assert_eq!((z.protokoll.len(), z.stand), (400, 450));
-        assert!(z.protokoll.back().unwrap().0.ends_with("Zeile 449"));
+        assert!(z.protokoll.back().unwrap().ganz().ends_with("Zeile 449"));
     }
 
     #[test]

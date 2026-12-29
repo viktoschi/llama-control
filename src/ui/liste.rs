@@ -1,8 +1,8 @@
 //! Linke Spalte: die Modelle.
 
-use super::App;
 use super::elemente::*;
 use super::ordner::Zweck;
+use super::{App, Seite};
 use crate::analyse::Analyse;
 use crate::kern::Zustand;
 use crate::konfig;
@@ -27,7 +27,7 @@ impl App {
                     Ton::Gut
                 });
                 let zustand = if self.fehlend.contains(&m.id) { Eintrag::Fehlt } else { Eintrag::Da(self.analysen.gelungene(m), ton) };
-                let gewaehlt = i == self.gewaehlt && self.hilfsmodell.is_none();
+                let gewaehlt = i == self.gewaehlt && self.hilfsmodell.is_none() && self.seite != Seite::Neue;
                 if eintrag(ui, &m.id, m.anzeige(), zustand, gewaehlt).clicked() {
                     wahl = Some(i);
                 }
@@ -39,12 +39,13 @@ impl App {
         self.analysen.weiterlesen(&self.daten.modelle);
     }
 
-    /// Neue Modelle aufnehmen, Modellordner, Liste neu lesen
+    /// Laufender Download, neue Modelle, Modellordner, Liste neu lesen
     fn listenfuss(&mut self, ui: &mut egui::Ui) {
+        self.download_in_der_liste(ui);
         ui.horizontal(|ui| {
-            let suchen = knopf(ui, true, Some(symbol::PLUS), "Modelle suchen");
-            if suchen.on_hover_text("neue GGUF-Dateien in die Liste aufnehmen oder ein kleines Modell herunterladen").clicked() {
-                self.modelle_suchen();
+            let neue = knopf(ui, true, Some(symbol::PLUS), "Modelle hinzufügen");
+            if neue.on_hover_text("herunterladen oder Dateien von diesem PC in die Liste nehmen").clicked() {
+                self.modelle_hinzufuegen();
             }
             let ordner = format!("Modellordner ändern\n{}", konfig::modell_ordner().display());
             if symbolknopf(ui, self.ordner.frei(), symbol::ORDNER, &ordner).clicked() {

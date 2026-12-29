@@ -69,7 +69,7 @@ impl ComfyUi {
         };
         let (h, z) = (c.clone(), z.clone());
         let mut gemeldet = None;
-        threads::taeglich(move || {
+        threads::regelmaessig(24, move || {
             let ok = h.neueste_holen();
             let update = h.update();
             if let Some(n) = update.as_ref().filter(|_| update != gemeldet) {

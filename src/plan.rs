@@ -346,9 +346,7 @@ fn nebenbedarf(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messun
     // nehmen wir heraus und setzen die Werte dieses Profils ein; sonst verfaelscht ein anderer
     // Kontext, ein anderes KV-Format oder ein anderer ubatch die Summe. Das Protokoll listet
     // MTP-Puffer doppelt; der Rest wird zur Reserve.
-    let voll_gemessen = messung.filter(|m| {
-        m.gpu_modell_mib >= 0.9 * a.gewichte_mib() && m.gpu_gesamt_mib > 0.0 && kv_quelle == "gemessen"
-    });
+    let voll_gemessen = messung.filter(|m| m.gpu_modell_mib >= 0.9 * a.gewichte_mib() && m.gpu_gesamt_mib > 0.0 && kv_quelle == "gemessen");
     let Some(m) = voll_gemessen else { return Nebenbedarf { kv, kv_wachsend, rechen, reserve: RESERVE_MIB } };
     plan.rechen_quelle = "aus Gesamtmessung";
     let kv_alt = m.kv_mib + m.rs_mib.unwrap_or(0.0);
@@ -383,9 +381,65 @@ fn cache_planen(plan: &mut Plan, a: &Analyse, p: &Profil, platz: f64) {
     }
 }
 
+// ---------------------------------------------------------------- Eignung
+
+/// Wie ein Modell, das noch nicht geladen ist, auf diesem PC laufen wuerde
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Eignung {
+    /// ganz auf der Grafikkarte
+    Gpu,
+    /// die Experten zum Teil im Arbeitsspeicher
+    Geteilt,
+    /// nur mit dem Prozessor
+    Cpu,
+    /// zu gross
+    Nein,
+}
+
+/// Mit den Vorgaben eines neuen Profils; der zweite Wert sagt, ob es nur knapp passt
+pub fn eignung(a: &Analyse, speicher: &Speicher) -> (Eignung, bool) {
+    let mut p = Profil::default();
+    if a.kontext_max > 0 {
+        p.kontext = p.kontext.min(a.kontext_max);
+    }
+    for modus in ["auto", "cpu"] {
+        p.modus = modus.into();
+        let plan = planen(&Modell::default(), a, &p, None, speicher);
+        let art = match plan.modus {
+            Modus::Gpu => Eignung::Gpu,
+            Modus::Cache => Eignung::Geteilt,
+            Modus::Cpu => Eignung::Cpu,
+        };
+        // Experten, die nicht in den Arbeitsspeicher passen, muesste Windows staendig von der SSD nachlesen
+        let zu_viele = art == Eignung::Geteilt && a.experten_mib > speicher.ram_frei * 1.2;
+        if plan.ampel() != Ampel::Rot && !zu_viele {
+            return (art, plan.ampel() == Ampel::Gelb);
+        }
+    }
+    (Eignung::Nein, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eignung_vor_dem_laden() {
+        let pc = Speicher { gpu_frei: 23_000.0, gpu_gesamt: 24_576.0, ram_frei: 19_600.0, ram_gesamt: 32_700.0, ..Default::default() };
+        let moe = |dicht_mib, experten_mib| Analyse { dicht_mib, experten_mib, ..analyse() };
+        assert_eq!(eignung(&moe(2_300.0, 17_200.0), &pc), (Eignung::Gpu, false));
+        assert_eq!(eignung(&moe(2_300.0, 17_200.0), &Speicher { gpu_frei: 10_000.0, ..pc }), (Eignung::Geteilt, false));
+        assert_eq!(eignung(&moe(2_300.0, 22_000.0), &pc), (Eignung::Geteilt, true), "der Arbeitsspeicher reicht kaum");
+        assert_eq!(eignung(&moe(8_000.0, 250_000.0), &pc).0, Eignung::Nein, "nicht staendig von der SSD");
+        let dicht = |dicht_mib| Analyse { dicht_mib, kv_kib_q8: 60.0, kontext_max: 262_144, ..Default::default() };
+        assert_eq!(eignung(&dicht(16_000.0), &pc), (Eignung::Gpu, false));
+        assert_eq!(eignung(&dicht(30_000.0), &pc).0, Eignung::Nein);
+        let viel_ram = Speicher { ram_frei: 50_000.0, ram_gesamt: 65_000.0, ..pc };
+        assert_eq!(eignung(&dicht(30_000.0), &viel_ram), (Eignung::Cpu, false));
+        let ohne_karte = Speicher { gpu_frei: 0.0, gpu_gesamt: 0.0, ..pc };
+        assert_eq!(eignung(&dicht(700.0), &ohne_karte), (Eignung::Cpu, false));
+        assert_eq!(eignung(&moe(2_300.0, 12_000.0), &ohne_karte), (Eignung::Cpu, false));
+    }
 
     /// wie Qwen4: 11 von 41 Schichten mit KV-Cache, MoE
     fn analyse() -> Analyse {

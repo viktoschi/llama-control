@@ -77,8 +77,8 @@ pub fn aufraeumen() {
     let Ok(exe) = std::env::current_exe() else { return };
     let (Some(ordner), Some(name)) = (exe.parent(), exe.file_stem()) else { return };
     let anfang = format!("{}.", name.to_string_lossy().to_lowercase());
-    let alt = system::dateien_in(ordner)
-        .filter(|p| system::name_klein(p).starts_with(&anfang) && p.extension().is_some_and(|e| e == "alt"));
+    let alt =
+        system::dateien_in(ordner).filter(|p| system::name_klein(p).starts_with(&anfang) && p.extension().is_some_and(|e| e == "alt"));
     for p in alt {
         let _ = std::fs::remove_file(p);
     }

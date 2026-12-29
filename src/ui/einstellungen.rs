@@ -4,7 +4,7 @@ use super::App;
 use super::elemente::*;
 use super::hilfe;
 use super::ordner::Zweck;
-use crate::{comfy, konfig, system, weiche};
+use crate::{comfy, konfig, schnellchat, system, weiche};
 use eframe::egui;
 
 impl App {
@@ -12,7 +12,9 @@ impl App {
         // oben, weil der Hinweis „verfügbar“ im Reiter hierher fuehrt
         self.selbst.zeigen(ui);
         karte(ui, |ui| self.chat(ui));
+        karte(ui, |ui| self.schnellchat(ui));
         karte(ui, |ui| self.modelle_verwalten(ui));
+        klappkarte(ui, "Programme anschließen", "Claude Code, Codex und andere", false, |ui| self.programme_anschliessen(ui));
         self.llamacpp.zeigen(ui);
     }
 
@@ -95,6 +97,36 @@ impl App {
                 self.einstellen(|e| e.bilder_chat_modell = id);
             }
         });
+    }
+
+    /// Kleines Chatfenster fuer zwischendurch
+    fn schnellchat(&mut self, ui: &mut egui::Ui) {
+        titel(ui, "Schnellchat");
+        let mut an = self.einst.schnellchat;
+        if schalter(ui, &mut an, "Aus jedem Programm mit einer Tastenkombination öffnen").changed() {
+            self.einstellen(|e| e.schnellchat = an);
+            schnellchat::einstellen(&self.einst);
+        }
+        if !an {
+            return;
+        }
+        let mut wahl = schnellchat::gewaehlt(&self.einst);
+        zeile(ui, "Tastenkombination", |ui| {
+            let tasten = schnellchat::TASTEN.iter().enumerate().map(|(i, t)| (i, t.1.to_string()));
+            let anzeige = schnellchat::TASTEN[wahl].1;
+            if klappliste(ui, "schnellchat_taste", 250.0, &mut wahl, anzeige, tasten) {
+                self.einstellen(|e| e.schnellchat_taste = schnellchat::TASTEN[wahl].0.into());
+                schnellchat::einstellen(&self.einst);
+            }
+            if knopf(ui, true, Some(symbol::CHAT), "Öffnen").clicked()
+                && let Err(e) = schnellchat::winken()
+            {
+                self.melden(format!("Der Schnellchat geht nicht auf: {e}"));
+            }
+        });
+        if schnellchat::belegt() {
+            meldung(ui, Ton::Warnung, "Diese Tastenkombination benutzt schon ein anderes Programm. Wähle eine andere.");
+        }
     }
 
     fn modelle_verwalten(&mut self, ui: &mut egui::Ui) {

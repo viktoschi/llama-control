@@ -2,16 +2,21 @@
 //! Bildschirms und speichert sie als Rohdaten (`name_BxH.rgba`). So laesst sich die Gestaltung pruefen, ohne dass
 //! ein Fenster aufgeht. Startet weder Dienste noch Modelle; der gezeigte Betriebszustand ist ein Beispiel.
 //!
-//! Umgebungsvariablen: BILDER_OHNE_HILFE zeigt alles wie nach „Verstanden“, BILDER_FREMD belegt 4,5 GB Grafikspeicher.
+//! Umgebungsvariablen: BILDER_OHNE_HILFE zeigt alles wie nach „Verstanden“, BILDER_FREMD belegt 4,5 GB Grafikspeicher,
+//! BILDER_NUR=24,25 zeichnet nur diese Nummern. Statt der Groesse kann „schnellchat“ stehen: Dann ist es der in seinen
+//! Zustaenden.
 
 use super::dialoge::Dialog;
 use super::dienste::Dienst;
-use super::{Ansicht, App, hilfe, stil};
+use super::schnellchat::{self, Schnellchat};
+use super::{Ansicht, App, Seite, hilfe, stil};
+use crate::gespraech::{Gespraech, Lage, Modellstand, Nachricht, Schritt};
 use crate::kern::{Art, Geteilt, Steuerung, Zustand};
+use crate::protokoll::Zeile;
 use crate::speicher::Speicher;
 use crate::{hilfsmodelle, konfig, litellm, nutzung};
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -30,10 +35,24 @@ struct Motiv {
     /// Mausklick an dieser Stelle
     klick: Option<(f32, f32)>,
     dialog: Option<fn() -> Dialog>,
+    /// „Modelle hinzufügen“; mit einem Namen auch die Suche: „anbieter/name“ oeffnet dieses Modell, sonst die beliebten
+    hinzufuegen: Option<&'static str>,
+    /// „Profile vergleichen“ mit dem, was in vergleiche.json steht
+    vergleich: bool,
 }
 
-const MOTIV: Motiv =
-    Motiv { name: "", ansicht: Ansicht::Modelle, nr: 0, laeuft: false, dunkel: true, hilfsmodell: false, klick: None, dialog: None };
+const MOTIV: Motiv = Motiv {
+    name: "",
+    ansicht: Ansicht::Modelle,
+    nr: 0,
+    laeuft: false,
+    dunkel: true,
+    hilfsmodell: false,
+    klick: None,
+    dialog: None,
+    hinzufuegen: None,
+    vergleich: false,
+};
 const LITELLM: Motiv = Motiv { ansicht: Ansicht::Dienst(Dienst::LiteLLM), ..MOTIV };
 const COMFY: Motiv = Motiv { ansicht: Ansicht::Dienst(Dienst::ComfyUI), ..MOTIV };
 
@@ -57,6 +76,12 @@ const MOTIVE: &[Motiv] = &[
     Motiv { name: "17_klick_info_profil", klick: Some((368.0, 176.0)), ..MOTIV },
     Motiv { name: "18_klick_klappkarte", klick: Some((413.0, 487.0)), ..MOTIV },
     Motiv { name: "22_hilfsmodell", hilfsmodell: true, ..MOTIV },
+    Motiv { name: "23_hinzufuegen", hinzufuegen: Some(""), ..MOTIV },
+    Motiv { name: "24_suche", hinzufuegen: Some("beliebt"), ..MOTIV },
+    Motiv { name: "25_modell_ansehen", hinzufuegen: Some("unsloth/Qwen4-35B-A3B-GGUF"), klick: Some((392.0, 518.0)), ..MOTIV },
+    Motiv { name: "26_modell_ansehen_hell", dunkel: false, hinzufuegen: Some("unsloth/gemma-4-12b-it-GGUF"), ..MOTIV },
+    Motiv { name: "27_vergleich", nr: 1, laeuft: true, vergleich: true, ..MOTIV },
+    Motiv { name: "28_vergleich_hell", nr: 1, dunkel: false, vergleich: true, ..MOTIV },
     Motiv { name: "13_protokoll", nr: 4, ..LITELLM },
     Motiv { name: "11_litellm_modelle_hell", nr: 1, dunkel: false, ..LITELLM },
 ];
@@ -71,6 +96,9 @@ pub struct Bilderlauf {
 }
 
 pub fn rendern(ordner: &str, groesse: &str) -> eframe::Result {
+    if groesse == "schnellchat" {
+        return schnellchat_rendern(ordner);
+    }
     let (b, h) = groesse.split_once('x').and_then(|(b, h)| Some((b.parse().ok()?, h.parse().ok()?))).unwrap_or((1200.0, 780.0));
     let ansicht = egui::ViewportBuilder::default()
         .with_title("Llama Control Bilder")
@@ -119,8 +147,100 @@ fn beispiel(laeuft: bool) -> Zustand {
         (z.tok_prompt, z.tok_ausgabe) = (1_940.0, 108.3);
         z.entladen_in = Some(430);
     }
-    z.log("LiteLLM gestartet auf Port 4000 (20 Modelle)", Art::Info);
+    z.zeile(Zeile::neu("LiteLLM gestartet auf Port 4000 (20 Modelle)", Art::Info));
     z
+}
+
+/// Das fertige Bild speichern und danach Bescheid sagen
+fn aufnehmen(ctx: &egui::Context, ordner: &Path, name: &'static str, gespeichert: &Arc<AtomicBool>) {
+    let (ordner, gespeichert) = (ordner.to_path_buf(), gespeichert.clone());
+    ctx.request_screenshot(move |bild| {
+        let rohdaten: Vec<u8> = bild.pixels().iter().flat_map(|p| p.to_array()).collect();
+        let [breite, hoehe] = bild.resolution();
+        std::fs::write(ordner.join(format!("{name}_{breite}x{hoehe}.rgba")), rohdaten).expect("Bild speichern");
+        gespeichert.store(true, Ordering::Relaxed);
+    });
+}
+
+// ---------------------------------------------------------------- Schnellchat
+
+/// Name, dunkel und was darin steht
+type Chatmotiv = (&'static str, bool, fn(&mut Schnellchat));
+
+const CHATS: &[Chatmotiv] = &[
+    ("30_schnellchat", true, |_| {}),
+    ("31_schnellchat_hell", false, |c| {
+        c.nachsehen =
+            || Ok(Modellstand { name: "Ein Modell mit langem Namen 235B-A22B (UD-IQ4_XXS)".into(), lage: Lage::Aus, ..modellstand() });
+        c.eingabe = "Wie viele Liter sind drei Gallonen?".into();
+    }),
+    ("32_schnellchat_antwort", true, |c| c.gespraech.vorgeben(gespraech(2), None, None)),
+    ("33_schnellchat_antwort_hell", false, |c| c.gespraech.vorgeben(gespraech(4), Some(Schritt::Schreibt), None)),
+    ("34_schnellchat_laedt", true, |c| {
+        c.nachsehen = || Ok(Modellstand { denkt: false, lage: Lage::Laedt(42), ..modellstand() });
+        c.gespraech.vorgeben(gespraech(1), Some(Schritt::Wartet), None);
+    }),
+    ("35_schnellchat_fehler", false, |c| {
+        c.nachsehen = || Err("Llama Control antwortet nicht.".into());
+        c.gespraech.vorgeben(Vec::new(), None, Some("Das Modell passt nicht in den freien Speicher.".into()));
+    }),
+];
+
+fn modellstand() -> Modellstand {
+    Modellstand { id: "qwen4".into(), name: "Qwen4 35B-A3B (IQ4_XS)".into(), denkt: true, lage: Lage::Bereit }
+}
+
+/// Die ersten Nachrichten eines Beispiels
+fn gespraech(anzahl: usize) -> Vec<Nachricht> {
+    const TEXTE: [&str; 4] = [
+        "Wie bekomme ich in Rust den Montag dieser Woche?",
+        "Am einfachsten mit `chrono`:\n\n```rust\nlet heute = chrono::Local::now().date_naive();\nlet tage = heute.weekday().num_days_from_monday() as i64; // Montag ist 0, Sonntag ist 6\nlet montag = heute - chrono::Duration::days(tage);\n```\n\n### Worauf es ankommt\n- **Montag** ist der *erste* Tag der Woche, `num_days_from_sunday` zählt anders.\n- Ohne Zeitzone rechnen, sonst liegt das Ergebnis bei der Umstellung auf Sommerzeit einen Tag daneben.",
+        "Danke! Und wo beginnt die Woche wann?",
+        "Das ist je nach Land verschieden:\n\n| Land | Woche beginnt | Bemerkung |\n|---|---|---|\n| Deutschland | Montag | seit 1976, so steht es auch in der Norm ISO 8601 |\n| USA | Sonntag | im Kalender, die Arbeitswoche beginnt auch dort am Montag |\n| Ägypten | Samstag | |\n\n1. Für Kalenderwochen gilt ISO 8601.\n2. Für die Anzeige zählt, was der Computer eingestellt hat.",
+    ];
+    let nachricht = |(i, text): (usize, &&str)| Nachricht { vom_modell: i % 2 == 1, text: text.to_string() };
+    TEXTE.iter().take(anzahl).enumerate().map(nachricht).collect()
+}
+
+struct Chatlauf {
+    chat: Schnellchat,
+    ordner: PathBuf,
+    motiv: usize,
+    bilder: u8,
+    gespeichert: Arc<AtomicBool>,
+}
+
+fn schnellchat_rendern(ordner: &str) -> eframe::Result {
+    let chat = Schnellchat::neu(std::sync::mpsc::channel().1, Gespraech::neu(9, || {}), || Ok(modellstand()));
+    let lauf = Chatlauf { chat, ordner: ordner.into(), motiv: 0, bilder: 0, gespeichert: Default::default() };
+    let erzeugen = |cc: &eframe::CreationContext| {
+        stil::schriften_laden(&cc.egui_ctx);
+        lauf
+    };
+    let optionen = eframe::NativeOptions { viewport: schnellchat::ansicht(), ..Default::default() };
+    eframe::run_native("llama_control_bilder", optionen, Box::new(|cc| Ok(Box::new(erzeugen(cc)))))
+}
+
+impl eframe::App for Chatlauf {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.ctx().request_repaint();
+        if self.gespeichert.swap(false, Ordering::Relaxed) {
+            self.motiv += 1;
+            self.bilder = 0;
+        }
+        let Some((name, dunkel, einstellen)) = CHATS.get(self.motiv) else { std::process::exit(0) };
+        if self.bilder == 0 {
+            stil::anwenden(ui.ctx(), *dunkel);
+            self.chat = Schnellchat::neu(std::sync::mpsc::channel().1, Gespraech::neu(9, || {}), || Ok(modellstand()));
+            einstellen(&mut self.chat);
+        }
+        self.chat.zeichnen(ui);
+        self.bilder = self.bilder.saturating_add(1);
+        // bis dahin hat das Fenster seine Groesse
+        if self.bilder == 20 {
+            aufnehmen(ui.ctx(), &self.ordner, name, &self.gespeichert);
+        }
+    }
 }
 
 impl App {
@@ -151,18 +271,21 @@ impl App {
             b.motiv += 1;
             b.bilder = 0;
         }
-        let Some(motiv) = MOTIVE.get(b.motiv) else { std::process::exit(0) };
-        b.bilder = b.bilder.saturating_add(1);
-        if b.bilder == 8 {
-            let (ordner, fertig) = (b.ordner.clone(), b.gespeichert.clone());
-            ctx.request_screenshot(move |bild| {
-                let rohdaten: Vec<u8> = bild.pixels().iter().flat_map(|p| p.to_array()).collect();
-                let [breite, hoehe] = bild.resolution();
-                std::fs::write(ordner.join(format!("{}_{breite}x{hoehe}.rgba", motiv.name)), rohdaten).expect("Bild speichern");
-                fertig.store(true, Ordering::Relaxed);
-            });
+        let nur = std::env::var("BILDER_NUR").ok();
+        let gewuenscht = |m: &Motiv| nur.as_ref().is_none_or(|n| n.split(',').any(|nr| m.name.split('_').next() == Some(nr)));
+        while MOTIVE.get(b.motiv).is_some_and(|m| !gewuenscht(m)) {
+            b.motiv += 1;
         }
-        if b.bilder == 1 {
+        let Some(motiv) = MOTIVE.get(b.motiv) else { std::process::exit(0) };
+        let neues = b.bilder == 0;
+        // aufgenommen wird erst, wenn Hugging Face geantwortet hat
+        if neues || !self.bibliothek.suche.wartet() {
+            b.bilder = b.bilder.saturating_add(1);
+        }
+        if b.bilder == 8 {
+            aufnehmen(ctx, &b.ordner, motiv.name, &b.gespeichert);
+        }
+        if neues {
             self.motiv_einstellen(ctx, motiv);
         }
     }
@@ -187,6 +310,20 @@ impl App {
                 self.profil.kontext = self.profil_gespeichert.kontext + if m.nr > 0 { 1024 } else { 0 };
             }
             Ansicht::Einstellungen => {}
+        }
+        self.seite = if m.hinzufuegen.is_some() { Seite::Neue } else { Seite::Modell };
+        match m.hinzufuegen {
+            Some(id) if id.contains('/') => {
+                let speicher = self.z.lesen().speicher;
+                self.bibliothek.suche.oeffnen(id.into(), speicher.an_gewoehnlichen_tagen());
+            }
+            Some("") => self.modelle_suchen(),
+            Some(_) => self.bibliothek.suche.suchen(),
+            None => {}
+        }
+        if m.vergleich {
+            self.modell_waehlen(m.nr);
+            self.vergleich_oeffnen();
         }
     }
 }

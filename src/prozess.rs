@@ -125,7 +125,7 @@ impl Dienstprozess {
 fn abschnitt(log: &Path, titel: &str) -> Result<File, String> {
     let _ = std::fs::create_dir_all(log.parent().unwrap_or(log));
     let mut datei = File::options().create(true).append(true).open(log).map_err(|e| format!("{}: {e}", log.display()))?;
-    let _ = writeln!(datei, "\n===== {} {titel} =====", zeit::uhrzeit());
+    let _ = writeln!(datei, "\n===== {} {titel} =====", zeit::jetzt());
     Ok(datei)
 }
 

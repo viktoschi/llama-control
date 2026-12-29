@@ -1,10 +1,8 @@
 //! Erster Start: llama.cpp, Modelle, LiteLLM und ComfyUI in vier Schritten.
 
 use super::elemente::*;
-use super::ordner::Zweck;
 use super::{Ansicht, App};
-use crate::speicher::Speicher;
-use crate::{comfy, konfig, litellm, llamacpp, system};
+use crate::{comfy, litellm, llamacpp};
 use eframe::egui;
 
 impl App {
@@ -20,8 +18,13 @@ impl App {
             schritt(ui, "1", llama, "llama.cpp", text, |ui| self.llamacpp.einrichten(ui));
 
             let modelle = !self.daten.modelle.is_empty();
-            let text = "Das Wissen: Ein Modell ist eine große Datei mit der Endung .gguf. Leg sie in den Ordner unten und klick auf „Modelle suchen“, oder lade unten ein kleines zum Ausprobieren.";
-            schritt(ui, "2", modelle, "Modelle", text, |ui| self.modelle_einrichten(ui, llama && !modelle));
+            let text = "Das Wissen: Ein Modell ist eine große Datei mit der Endung .gguf. Nimm eine, die du schon hast, oder lade hier eine herunter.";
+            schritt(ui, "2", modelle, "Modelle", text, |ui| {
+                if modelle {
+                    hinweis(ui, format!("{} in der Liste", self.daten.modelle.len()));
+                }
+                self.modellquellen(ui);
+            });
 
             let text = "Freiwillig: verbindet andere Programme wie OpenCode mit deinen Modellen. Zum Chatten im Browser brauchst du es nicht.";
             schritt(ui, "3", litellm::eingerichtet(), "LiteLLM", text, |ui| self.dienste.litellm_einrichten(ui, false));
@@ -43,33 +46,6 @@ impl App {
         });
     }
 
-    /// `dran`: Das ist der naechste noetige Schritt
-    fn modelle_einrichten(&mut self, ui: &mut egui::Ui, dran: bool) {
-        let anzahl = self.daten.modelle.len();
-        if anzahl > 0 {
-            hinweis(ui, format!("{anzahl} in der Liste"));
-        }
-        let ordner = konfig::modell_ordner();
-        ui.horizontal(|ui| {
-            if haupt_oder_knopf(ui, dran, true, symbol::SUCHEN, "Modelle suchen").clicked() {
-                self.modelle_suchen();
-            }
-            if knopf(ui, self.ordner.frei(), Some(symbol::ORDNER), "Anderer Ordner …").clicked() {
-                self.ordner.oeffnen(Zweck::Modelle);
-            }
-            if symbolknopf(ui, true, symbol::ORDNER_OEFFNEN, "Ordner im Explorer öffnen").clicked() {
-                system::im_explorer(&ordner);
-            }
-            ui.hyperlink_to("GGUF-Modelle bei Hugging Face", "https://huggingface.co/models?library=gguf&sort=trending");
-        });
-        hinweis(ui, format!("Ordner: {}", ordner.display()));
-        if self.einst.hilfe && anzahl == 0 {
-            groessenhilfe(ui);
-        }
-        self.neue_modelle(ui);
-        self.startmodelle(ui);
-    }
-
     /// Hinweis ueber der Modellansicht, solange llama.cpp fehlt
     pub(super) fn llama_fehlt(&mut self, ui: &mut egui::Ui) {
         if llamacpp::server_finden().is_some() {
@@ -87,21 +63,6 @@ impl App {
             });
         });
     }
-}
-
-/// Welche Modellgroesse passt zu dieser Grafikkarte? Faustregel: Datei etwa 3 GB kleiner als der Grafikspeicher
-fn groessenhilfe(ui: &mut egui::Ui) {
-    let gpu = Speicher::jetzt().gpu_gesamt / 1024.0;
-    let text = if gpu > 0.0 {
-        let datei = (gpu - 3.0).max(2.0);
-        format!("Deine Grafikkarte hat {gpu:.0} GB. Such eine Datei mit höchstens etwa {datei:.0} GB, am besten mit „Q4_K_M“ im Namen.")
-    } else {
-        "Es wurde keine NVIDIA-Grafikkarte gefunden. Nimm für den Anfang ein kleines Modell mit höchstens 4 GB.".into()
-    };
-    ui.horizontal(|ui| {
-        info_symbol(ui, 15.0);
-        ui.add(egui::Label::new(text).wrap());
-    });
 }
 
 /// Karte mit Nummer (oder Haken), Titel und Inhalt

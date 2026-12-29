@@ -33,6 +33,10 @@ pub struct Einstellungen {
     pub agent_verlassen: bool,
     /// leer = `arbeitsordner` neben der exe
     pub arbeitsordner: String,
+    /// Kleines Chatfenster, das mit einer Tastenkombination aus jedem Programm aufgeht
+    pub schnellchat: bool,
+    /// Tastenkombination dafuer, siehe `schnellchat::TASTEN`; leer = die erste
+    pub schnellchat_taste: String,
     /// LiteLLM mit der Steuerung starten
     pub litellm: bool,
     pub litellm_port: u16,
@@ -64,6 +68,8 @@ impl Default for Einstellungen {
             agent: false,
             agent_verlassen: false,
             arbeitsordner: String::new(),
+            schnellchat: false,
+            schnellchat_taste: String::new(),
             litellm: true,
             litellm_port: 4000,
             litellm_gescheitert: Vec::new(),

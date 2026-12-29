@@ -45,6 +45,12 @@ mit Version und Update, Chat, Laden und Entladen).
 Nach neuen Versionen von llama.cpp, LiteLLM, ComfyUI und sich selbst sieht es beim Start und einmal am Tag; dann steht unter dem
 Reiter „… verfügbar“. Installiert wird erst auf Klick.
 Unter jedem Namen steht der Zustand, rechts daneben GPU- und RAM-Belegung. Unten zeigt eine Zeile die letzte Meldung; ein Klick auf den Pfeil öffnet das Protokoll.
+Es steht mit Datum auch in `logs\llama-control.log` und übersteht Neustart und Absturz. Darin steht auch, wann der PC im
+Standby war und wann Llama Control selbst plötzlich viel mehr Speicher belegt.
+
+**Schnellchat:** Eine Tastenkombination (Alt + Leertaste oder eine von zwei anderen) öffnet aus jedem Programm ein kleines Chatfenster.
+Es antwortet das geladene Modell, sonst wird das zuletzt benutzte geladen. In Vollbild-Programmen bleibt die Taste frei.
+Ab Werk aus, der Schalter steht unter „Einstellungen“.
 
 Ist Port 8099 schon belegt (etwa von einer zweiten, alten Steuerung), zeigt Llama Control das unten rechts an.
 
@@ -75,8 +81,14 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
   Größe und KLD (Unsloth), dazu Dateien aus `"engram_dateien"` in `modelle.json`; Ablage SSD (`--lazy-mode on`) oder RAM (`off`). Externe Fassung über `--ple`.
 - **Messungen:** Nach jedem Start liest die Steuerung die Puffer aus `logs\start.log` (`-lv 4`) und den
   GPU-Zuwachs und speichert sie in `messwerte.json`. Der nächste Plan rechnet damit.
-- **Startmodelle:** Wer noch kein Modell hat, lädt beim ersten Start oder unter „Modelle suchen“ mit einem Klick MiniCPM5 1B (0,7 GB)
+- **Startmodelle:** Wer noch kein Modell hat, lädt beim ersten Start oder unter „Modelle hinzufügen“ mit einem Klick MiniCPM5 1B (0,7 GB)
   oder 2B (1,6 GB) von Hugging Face, mit fester Prüfsumme und den Werten des Herstellers.
+- **Modelle von Hugging Face:** „Modelle hinzufügen“ sucht dort nach GGUF-Modellen und zeigt zu jeder Fassung vor dem Download,
+  ob sie auf die Grafikkarte passt. Dafür liest es nur den Anfang der Datei. Downloads lassen sich anhalten und machen nach
+  Abbruch, Standby oder Neustart dort weiter, wo sie waren; am Ende wird die Prüfsumme verglichen. Bildteil und geteilte Dateien
+  kommen mit. Modelle, die ein Konto verlangen, gehen nicht.
+- **Profile vergleichen:** Hat ein Modell mehrere Profile, lädt „Vergleichen“ eines nach dem anderen, misst Lesen und Schreiben in
+  Token/s, GPU und RAM und merkt sich die Werte in `vergleiche.json`. Danach läuft wieder, was vorher lief.
 - **Agent-Modus:** Im Chat darf das Modell Dateien lesen und schreiben, aber nur im Arbeitsordner. Ab Werk aus.
   Verlassen darf es ihn nur mit einem eigenen Haken, der auch Befehle erlaubt und beim Ausschalten verfällt. Die Werkzeuge sind ein eigener MCP-Server statt `--tools`, denn die kennen keine Ordnergrenze.
 - **Bilder im Chat:** Das Textmodell lässt ComfyUI malen, das Bild erscheint im Chat (`--bildwerkzeug`). Passen beide nicht zugleich auf die
@@ -91,10 +103,21 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
 - **Verbrauch:** LiteLLM meldet nach jeder Anfrage die Tokenzahlen an die Weiche (`POST /nutzung`, nur mit Schlüssel);
   `nutzung.json` sammelt sie je Tag und Modell, ohne Texte. Anfragen an LiteLLM vorbei fehlen dort.
 - **Live:** Token/s (Prompt, Ausgabe) aus `/metrics`, RAM und GPU je Modell.
-- **Modelle suchen:** findet neue GGUFs im Modellordner (`modell_ordner` in `einstellungen.json`) und trägt sie in `modelle.json` ein.
+- **Modelle hinzufügen:** findet neue GGUFs im Modellordner (`modell_ordner` in `einstellungen.json`) und trägt sie in `modelle.json` ein.
+  Empfiehlt der Hersteller in der GGUF Werte fürs Sampling, beginnen neue Profile damit.
 - **Sichere Dateien:** JSON-Dateien werden erst daneben geschrieben und dann umbenannt, ein Absturz hinterlässt also
   keine halbe Datei. Lässt sich eine nicht lesen, steht das unten im Fenster; vor dem Überschreiben bleibt sie als
   `.defekt` liegen.
+
+## Claude Code, Codex und andere Programme
+
+„Einstellungen“ → „Programme anschließen“ gibt fertige Zeilen zum Einfügen. Für Claude Code gelten sie nur in dem einen
+PowerShell-Fenster, für Codex in einem eigenen Profil; ohne sie arbeiten beide weiter mit dem Konto ihres Anbieters. Für alles
+andere genügt die Adresse `http://127.0.0.1:8098/v1`, ein Schlüssel ist nicht nötig.
+
+- Das Profil sollte mindestens 32K Kontext haben, besser 64K. Allein die Anweisungen von Claude Code brauchen rund 13.500 Token.
+- Verlangt ein Programm eine Denkstufe, die das Modell nicht kennt (`minimal`, `medium`, `max` …), nimmt die Weiche die nächste
+  passende. Systemtexte mitten im Gespräch werden zu Hinweisen, wenn die Chat-Vorlage sie sonst ablehnt (`src/anpassung.rs`).
 
 ## Weiche und LiteLLM (für OpenCode & Co.)
 
@@ -107,12 +130,16 @@ OpenCode ─► LiteLLM 127.0.0.1:4000 ─┬─► Cloud-Anbieter (aus litellm\
 - **Weiche** (`src/weiche.rs`, Port `weiche_port` in `einstellungen.json`, Standard 8098): OpenAI-kompatibel.
   `GET /v1/models` listet alle vorhandenen Modelle aus `modelle.json` mit Kontext und Fähigkeiten.
   `POST /v1/chat/completions` lädt das verlangte Modell, wenn ein anderes läuft (`auto_wechsel`), und streamt die
-  Antwort durch. `POST /v1/images/generations` erzeugt Bilder über ComfyUI; läuft ComfyUI nicht, startet die Weiche
+  Antwort durch; dasselbe geht im Format von Claude (`/v1/messages`) und im neueren von OpenAI (`/v1/responses`).
+  `POST /v1/images/generations` erzeugt Bilder über ComfyUI; läuft ComfyUI nicht, startet die Weiche
   es unsichtbar (Log `logs\comfyui.log`). Ein Wechsel wartet, bis laufende Antworten fertig sind (höchstens 20 Minuten).
   Der Schalter „Bei Anfragen laden“ (Reiter Modelle unten links, Infobereich, `POST 8099/auto_laden?an=0`)
   schaltet Laden, Wechseln und Bilder ab, etwa wenn andere Programme die Grafikkarte brauchen. Vor einem Sprachmodell gibt ComfyUI seinen Grafikspeicher ab (`/free`).
   Bildmodelle stehen in `bilder.json`; „Bildmodelle suchen“ findet SDXL, FLUX 1, FLUX 2 Klein, FLUX 3 und Qwen-Image 2.1 im ComfyUI-Modellordner (am Inhalt der
   Datei erkannt, nur mit allen Zusatzdateien; LoRA und Vorspann je Eintrag möglich).
+- **Fremde Webseiten bleiben draußen:** Ein Browser lässt jede Webseite Anfragen an den eigenen PC schicken. Weiche und
+  Steuer-API lehnen sie ab, erlaubt sind nur Seiten von diesem PC. Ein llama-server nimmt im Browser nur seinen eigenen Chat an.
+  Soll eine andere Chat-Oberfläche direkt mit ihm reden, gehört ihre Adresse in „Weitere Argumente“ (`--cors-origins http://…`).
 - **Hilfsmodelle** (`src/hilfsmodelle.rs`): Embedding und Reranker aus dem Modellordner, am GGUF-Kopf erkannt. Sie laufen
   immer auf der CPU (Ports 1241 und 1242) neben dem Sprachmodell und starten mit der ersten Anfrage an `/v1/embeddings` oder
   `/v1/rerank` der Weiche. Nach der Zeit aus „Textmodell entladen nach“ ohne Anfrage geben sie ihren Speicher frei und laden
@@ -178,13 +205,15 @@ läuft weiter; die neue Fassung gilt ab dem nächsten Start.
 
 Nur im Debug-Build (`target\debug\LlamaControl.exe`):
 
-- `--bilder <Ordner> [1240x820]` rendert alle Ansichten unsichtbar als Rohbilder.
+- `--bilder <Ordner> [1240x820]` rendert alle Ansichten unsichtbar als Rohbilder, mit `schnellchat` statt der Größe den Schnellchat.
 - `--einrichten llama|modelle|startmodell|litellm|comfy` führt die Schritte der Einrichtung aus; `llama-version <Build>`,
-  `litellm-version <Version>` und `selbstupdate <Modell> <Profil>` prüfen Update und Rückweg.
+  `litellm-version <Version>` und `selbstupdate <Modell> <Profil>` prüfen Update und Rückweg. `huggingface [Suchtext]`
+  sucht Modelle, `vergleich <Modell>` misst seine Profile.
 - `LLAMA_CONTROL_DATEN=<Ordner>` nimmt einen anderen Datenordner, etwa einen leeren für den ersten Start.
 - `LLAMA_TEST_FASSUNG=b13304` installiert genau diese llama.cpp-Fassung statt der neuesten.
 - `LLAMA_TEST_GITHUB=http://127.0.0.1:8765` fragt Releases bei einem nachgebauten GitHub an, `LLAMA_TEST_VERSION=0.1.0` gibt
-  eine eigene Version vor und `LLAMA_TEST_VERSTECKT=1` startet nach einem Update ohne Fenster.
+  eine eigene Version vor und `LLAMA_TEST_VERSTECKT=1` startet nach einem Update ohne Fenster. `LLAMA_TEST_HUGGINGFACE` macht
+  dasselbe für die Modellsuche.
 - `LLAMA_ATTRAPPE=1` startet statt llama-server einen Ersatz (`src\attrappe.rs`); so laufen Laden, Wechseln und Entladen mit
   echten Prozessen.
 - `LLAMA_TEST_SPEICHER=22500,24576,21000,32700` gibt GPU und RAM vor (je frei und gesamt, MiB), damit Pläne vergleichbar sind.
@@ -200,9 +229,13 @@ miteinander: `Geteilt` ist der Zustand zum Lesen, `Steuerung` nimmt Befehle an.
 |---|---|
 | `main`, `befehlszeile` | Start, nur eine Instanz; Aufrufe ohne Fenster (`--plan`, `--mcp` …) |
 | `kern` | llama-server starten, stoppen, wechseln, beobachten; nach einer Ruhezeit entladen |
-| `weiche` | OpenAI-kompatibler Eingang 8098; wechselt zwischen Sprachmodell und Bild |
+| `weiche`, `anpassung` | OpenAI-kompatibler Eingang 8098, wechselt zwischen Sprachmodell und Bild; macht Anfragen für das Modell passend |
 | `api`, `mcp` | Steuer-API 8099; MCP-Server (stdio) |
-| `startmodelle` | zwei kleine Modelle zum Loslegen herunterladen |
+| `huggingface`, `modelldownload` | Modelle suchen und vor dem Laden abschätzen; große Dateien laden und nach Abbrüchen fortsetzen |
+| `startmodelle` | zwei kleine Modelle zum Loslegen |
+| `vergleich` | Profile eines Modells nacheinander messen |
+| `schnellchat`, `gespraech` | Tastenkombination und Chatfenster; Gespräch mit dem Modell |
+| `protokoll`, `waechter` | Meldungen im Fenster und in der Datei; Standby und eigener Speicher |
 | `arbeitsordner` | MCP-Server für den Chat: Werkzeuge des Agent-Modus mit fester Ordnergrenze |
 | `bildwerkzeug` | MCP-Server für den Chat, lässt ComfyUI Bilder malen |
 | `websuche` | MCP-Server für den Chat, reicht die Suche an Exa weiter |
@@ -218,11 +251,13 @@ Fähigkeiten, `plan` rechnet mit Profil und Messwerten den Speicherplan, `startb
 
 **Einstellungen (`konfig\`):** `modelle` modelle.json, `profile` `profile\<id>\<Name>.json`, `einstellungen` einstellungen.json,
 `ordner` wo die Programme liegen, `dateien` sicheres Lesen und Schreiben. Alle Daten liegen neben der exe, dazu
-`messwerte.json`, `nutzung.json` und `logs\`.
+`messwerte.json`, `vergleiche.json`, `nutzung.json` und `logs\`.
 
 **Oberfläche (`ui\`, egui):** `mod` Stand des Fensters, `rahmen` Kopf und Fuß, `liste` Modelle links, `modell` ein Modell,
-`bibliothek` neue Modelle finden, `einrichtung` erster Start, `einstellungen`, `selbst` und `llamacpp` der Reiter „Einstellungen“,
-`dienste\` LiteLLM und ComfyUI (je Unterreiter eine Datei, `entwuerfe` hält Ungespeichertes), `dialoge` Rückfragen. Darunter `stil` (Farben, Schriften; die Kontraste prüft ein
+`vergleich` seine Profile, `bibliothek` und `suche` neue Modelle, `einrichtung` erster Start, `einstellungen`, `anschluss`, `selbst`
+und `llamacpp` der Reiter „Einstellungen“, `dienste\` LiteLLM und ComfyUI (je Unterreiter eine Datei, `entwuerfe` hält
+Ungespeichertes), `dialoge` Rückfragen. `schnellchat` ist ein eigenes Fenster in einem eigenen Prozess (`LlamaControl.exe --schnellchat`),
+`formatiert` zeichnet darin die Antworten. Darunter `stil` (Farben, Schriften; die Kontraste prüft ein
 Test), `elemente` (Bausteine), `hilfe` (Erklärungen) und `ordner` (Ordner auswählen).
 
 **Helfer:** `prozess` Dienste unsichtbar starten, an die Steuerung binden und protokollieren; `pakete` GitHub-Releases laden,
@@ -241,7 +276,7 @@ prüfen, entpacken; `vorgang` Arbeit im Hintergrund mit Fortschritt; `netz` HTTP
 - Ein von Hand gepushter Tag `vX.Y.Z` gibt ein Release mit genau dieser Nummer; sie muss zu `Cargo.toml` passen.
 
 Vor dem Packen laufen `cargo test` und `LlamaControl.exe --plan` als Selbsttest. Die Tags entstehen auf GitHub; lokal holt
-`git fetch --tags` sie ab. `modelle.json` liegt nicht im Paket, „Modelle suchen“ legt sie an.
+`git fetch --tags` sie ab. `modelle.json` liegt nicht im Paket, „Modelle hinzufügen“ legt sie an.
 
 ## Messungen auf einer RTX 3090 (08.12.2026, Qwen4 UD-IQ4_XS, Q8-Engram, 64K)
 

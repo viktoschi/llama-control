@@ -61,6 +61,18 @@ pub fn installierter_build() -> Option<u32> {
     build.or_else(|| hoechste_nummer(&llama_ordner(), r"(?i)llama-b(\d+)-bin-win"))
 }
 
+/// Kennt das installierte llama.cpp diese Bauart eines Modells? Ihre Namen stehen in seiner Bibliothek.
+/// None = laesst sich nicht feststellen
+pub fn kennt(bauart: &str) -> Option<bool> {
+    let bibliothek = std::fs::read(server_finden()?.with_file_name("llama.dll")).ok()?;
+    let enthaelt = |name: &str| {
+        let gesucht = [name.as_bytes(), b"\0"].concat();
+        bibliothek.windows(gesucht.len()).any(|stelle| stelle == gesucht)
+    };
+    // nur wenn wenigstens die aelteste Bauart zu finden ist, sagt das Fehlen einer anderen etwas aus
+    enthaelt("llama").then(|| enthaelt(bauart))
+}
+
 /// Hauptversion der CUDA-Laufzeit (cudart64_13.dll) in diesem Ordner
 fn cuda_laufzeit(ordner: &Path) -> Option<u32> {
     hoechste_nummer(ordner, r"(?i)^cudart64_(\d+)\.dll$")

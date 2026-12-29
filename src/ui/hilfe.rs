@@ -16,6 +16,16 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
         "Mit „Standard“ anfangen.",
     ),
     (
+        "Profile vergleichen",
+        "Jedes Profil wird geladen und bekommt dieselbe Aufgabe. „Liest“ zeigt, wie schnell das Modell deinen Text aufnimmt, „Schreibt“, wie schnell die Antwort entsteht. Ein Token ist ein Wortstück, 100 Token sind etwa 75 Wörter.",
+        "Zum Chatten zählt vor allem „Schreibt“: Ab etwa 10 Token/s kommt der Text schneller, als man ihn liest.",
+    ),
+    (
+        "Schnellchat",
+        "Öffnet aus jedem Programm heraus ein kleines Chatfenster. Es antwortet das geladene Modell, sonst wird das zuletzt benutzte geladen. Enter schickt die Frage ab, Umschalt + Enter beginnt eine neue Zeile, Esc schließt das Fenster. Nach zehn Minuten Pause ist das Gespräch vergessen.",
+        "Einschalten, wenn du oft kurze Fragen hast. In Vollbild-Programmen bleibt die Tastenkombination frei.",
+    ),
+    (
         "Speicherplan",
         "Zeigt vor dem Start, ob das Modell auf deinen PC passt. Am schnellsten ist es, wenn alles in den Speicher der Grafikkarte (GPU) passt. Die senkrechte Linie im Balken zeigt, wie viel gerade frei ist.",
         "Grün: einfach starten. Gelb: geht, kann aber langsam sein. Rot: weniger Kontext einstellen, andere Programme schließen oder ein kleineres Modell nehmen.",
@@ -123,6 +133,17 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
     ("Flash-Attention", "Ein schnelleres Rechenverfahren, das auch Speicher spart.", "An."),
     ("Weitere Argumente", "Zusätzliche Startbefehle für llama-server, falls du in einer Anleitung welche findest.", "Leer lassen."),
     ("Befehl", "So ruft Llama Control das Programm llama-server auf. Nützlich, wenn du jemanden um Hilfe bittest.", ""),
+    // ---- Modelle hinzufuegen
+    (
+        "Modelle herunterladen",
+        "Hugging Face ist die größte Sammlung frei verfügbarer Sprachmodelle. Llama Control fragt dort erst, wenn du auf „Suchen“ klickst, und schickt nur deinen Suchtext mit.",
+        "Bekannte Anbieter sind unsloth, bartowski, ggml-org und lmstudio-community.",
+    ),
+    (
+        "Alle Fassungen",
+        "Dasselbe Modell gibt es unterschiedlich stark verkleinert. Q8 antwortet fast wie das Original, Q4 ist etwa halb so groß und immer noch gut, unter Q3 werden die Antworten merklich schlechter.",
+        "Die vorgeschlagene Fassung.",
+    ),
     // ---- Liste
     (
         "Bei Anfragen laden",
@@ -158,6 +179,11 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
         "ComfyUI entladen nach",
         "So lange nach dem letzten Bild behält ComfyUI sein Modell auf der Grafikkarte, auch wenn du das Bild im Browser gerechnet hast. ComfyUI selbst läuft danach weiter, nur das nächste Bild dauert etwas länger. Startest du ein Textmodell, macht ComfyUI in jedem Fall vorher Platz.",
         "30 Minuten; kürzer, wenn auch andere Programme die Grafikkarte brauchen.",
+    ),
+    (
+        "Programme anschließen",
+        "Programmierhelfer und andere Programme auf diesem PC können mit deinen eigenen Modellen arbeiten statt mit denen aus dem Internet. Fragt eines nach einem Modell, lädt Llama Control es von selbst, mit dem zuletzt benutzten Profil.",
+        "Für Claude Code und Codex ein Modell nehmen, das „Werkzeuge“ kann, mit 64K Kontext oder mehr.",
     ),
     // ---- LiteLLM
     (
@@ -265,7 +291,7 @@ pub const EINFUEHRUNGEN: &[(&str, Einfuehrung)] = &[
             titel: "Hier startest du deine Sprachmodelle",
             text: "Ein Sprachmodell ist ein Programm wie ChatGPT, nur läuft es auf deinem eigenen PC. Nichts verlässt dabei deinen Rechner.",
             schritte: &[
-                "Noch kein passendes Modell? Links unten auf „Modelle suchen“ klicken. Dort kannst du auch zwei kleine Modelle zum Ausprobieren herunterladen (0,7 und 1,6 GB).",
+                "Noch kein passendes Modell? Links unten auf „Modelle hinzufügen“ klicken. Dort kannst du welche suchen und herunterladen und siehst vorher, was auf deinen PC passt.",
                 "Links ein Modell auswählen.",
                 "Im Speicherplan nachsehen, ob es passt.",
                 "Auf „Starten“ klicken und warten, bis der Punkt grün wird. Beim ersten Mal kann das ein bis zwei Minuten dauern.",

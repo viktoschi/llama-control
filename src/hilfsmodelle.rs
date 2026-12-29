@@ -6,7 +6,7 @@ use crate::gguf::{Gguf, Wert};
 use crate::kern::{Art, Geteilt};
 use crate::prozess::{Anlauf, Dienstprozess};
 use crate::threads::sperren;
-use crate::{konfig, llamacpp, netz, system};
+use crate::{konfig, llamacpp, netz, startbefehl, system};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -115,7 +115,7 @@ fn durchsuchen() -> Vec<Hilfsmodell> {
     /// schon gelesene Dateien; ein GGUF-Kopf dauert je nach Wortschatz bis zu einer halben Sekunde
     static GELESEN: LazyLock<Mutex<HashMap<PathBuf, Option<Aufgabe>>>> = LazyLock::new(Default::default);
     let mut dateien = system::dateien_unter(&konfig::modell_ordner());
-    dateien.retain(|p| system::name_klein(p).ends_with(".gguf") && !system::name_klein(p).starts_with("mmproj"));
+    dateien.retain(|p| system::name_klein(p).ends_with(".gguf") && !system::name_klein(p).contains("mmproj"));
     dateien.sort();
     let mut gelesen = sperren(&GELESEN);
     let modell = |datei: PathBuf| {
@@ -222,6 +222,7 @@ fn argumente(m: &Hilfsmodell, pause_min: u32) -> Vec<String> {
         .into_iter()
         .chain(["-dev", "none", "-ngl", "0", "--fit", "off", "-np", "1"])
         .chain(["-c", "8192", "-b", "8192", "-ub", "8192", "-t", &kerne, "-tb", &kerne])
+        .chain(["--cors-origins", &startbefehl::erlaubte_herkunft(m.aufgabe.port())])
         .map(String::from)
         .collect();
     a.push(if m.aufgabe == Aufgabe::Embedding { "--embeddings" } else { "--reranking" }.into());

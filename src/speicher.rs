@@ -3,9 +3,9 @@
 use crate::system;
 use std::path::Path;
 use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ};
 
 /// Bytes je MiB
 pub const MIB: f64 = 1_048_576.0;
@@ -35,6 +35,13 @@ impl Speicher {
     /// Lage, wenn ein Modell, das so viel belegt, beendet ist
     pub fn ohne_modell(self, gpu: f64, ram: f64) -> Speicher {
         Speicher { gpu_frei: self.gpu_frei + gpu, ram_frei: self.ram_frei + ram, ..self }
+    }
+
+    /// Was einem Modell an gewoehnlichen Tagen bleibt, auch wenn gerade ein anderes Programm viel belegt: Windows
+    /// braucht rund 1,5 GB der Grafikkarte und zusammen mit dem Browser zwei Fuenftel des Arbeitsspeichers
+    pub fn an_gewoehnlichen_tagen(self) -> Speicher {
+        let gpu_frei = self.gpu_frei.max(self.gpu_gesamt - 1536.0).max(0.0);
+        Speicher { gpu_frei, ram_frei: self.ram_frei.max(self.ram_gesamt * 0.6), ..self }
     }
 }
 
@@ -80,6 +87,16 @@ pub fn ram_von_prozess(pid: u32) -> f64 {
         let ok = GetProcessMemoryInfo(h, &mut z, z.cb);
         CloseHandle(h);
         if ok == 0 { 0.0 } else { z.WorkingSetSize as f64 / MIB }
+    }
+}
+
+/// Was Llama Control selbst reserviert hat, auch wenn es ausgelagert ist (im Task-Manager „Zugesicherte Größe“)
+pub fn eigener() -> f64 {
+    unsafe {
+        let mut z: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        z.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut z).cast(), z.cb);
+        if ok == 0 { 0.0 } else { z.PrivateUsage as f64 / MIB }
     }
 }
 

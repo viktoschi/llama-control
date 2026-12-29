@@ -23,6 +23,32 @@ pub fn fest(text: impl Into<String>) -> RichText {
     RichText::new(text).monospace()
 }
 
+/// 1234567 -> „1,2 Mio.“
+pub fn kurzzahl(n: u64) -> String {
+    let (teiler, einheit) = match n {
+        0..1_000 => return n.to_string(),
+        1_000..999_500 => (1e3, "Tsd."),
+        999_500..999_500_000 => (1e6, "Mio."),
+        _ => (1e9, "Mrd."),
+    };
+    let x = n as f64 / teiler;
+    let zahl = if x < 10.0 || teiler > 1e3 { format!("{x:.1}") } else { format!("{x:.0}") };
+    format!("{} {einheit}", zahl.trim_end_matches(".0").replace('.', ","))
+}
+
+/// 1234567 -> „1.234.567“
+pub fn tausender(n: u64) -> String {
+    let z = n.to_string();
+    let mut aus = String::new();
+    for (i, c) in z.chars().enumerate() {
+        if i > 0 && (z.len() - i).is_multiple_of(3) {
+            aus.push('.');
+        }
+        aus.push(c);
+    }
+    aus
+}
+
 /// Ueberschrift einer Karte oder eines Abschnitts; mit Info-Symbol, wenn es eine Erklaerung gibt
 pub fn titel(ui: &mut egui::Ui, text: impl Into<String>) {
     let text = text.into();
@@ -654,4 +680,27 @@ pub fn argumentfeld(ui: &mut egui::Ui, name: &str, argumente: &mut Vec<String>) 
     }
     ui.data_mut(|d| d.insert_temp(id, text));
     geaendert
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zahlen_lesbar() {
+        for (n, soll) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1 Tsd."),
+            (1_250, "1,2 Tsd."),
+            (45_300, "45 Tsd."),
+            (1_000_000, "1 Mio."),
+            (1_260_000, "1,3 Mio."),
+            (2_500_000_000, "2,5 Mrd."),
+        ] {
+            assert_eq!(kurzzahl(n), soll, "{n}");
+        }
+        assert_eq!(tausender(1_234_567), "1.234.567");
+        assert_eq!(tausender(12), "12");
+    }
 }

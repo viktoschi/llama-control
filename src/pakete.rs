@@ -4,6 +4,7 @@
 use crate::kodierung::hex;
 use crate::vorgang::Vorgang;
 use crate::{felder, konfig, netz};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -12,13 +13,13 @@ use std::time::Duration;
 
 // ---------------------------------------------------------------- Releases
 
-/// Eine Datei eines GitHub-Release
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Eine Datei zum Herunterladen, etwa aus einem GitHub-Release
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Paket {
     pub name: String,
     pub url: String,
     pub groesse: u64,
-    /// SHA-256, wie GitHub sie nennt
+    /// SHA-256, wie der Anbieter sie nennt
     pub sha256: Option<String>,
 }
 

@@ -1,8 +1,8 @@
 //! Hilfsmodelle (Embedding, Reranker): unter den Sprachmodellen in der Liste, rechts ihre eigene kleine Ansicht.
 
-use super::App;
 use super::elemente::*;
 use super::liste::{Eintrag, eintrag};
+use super::{App, Seite};
 use crate::hilfsmodelle::{self, Aufgabe, Hilfsmodell};
 use crate::speicher;
 use eframe::egui;
@@ -42,9 +42,10 @@ impl App {
             });
             for m in &alle {
                 let aufgabe = (m.aufgabe.name(), erklaerung(m.aufgabe));
-                let gewaehlt = self.hilfsmodell.as_ref() == Some(&m.id);
+                let gewaehlt = self.hilfsmodell.as_ref() == Some(&m.id) && self.seite == Seite::Modell;
                 if eintrag(ui, &m.id, &m.id, Eintrag::Hilfsmodell(aufgabe, ton(m)), gewaehlt).clicked() {
                     self.hilfsmodell = Some(m.id.clone());
+                    self.seite = Seite::Modell;
                 }
             }
         });

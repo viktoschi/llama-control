@@ -8,7 +8,8 @@ use crate::fenster::{Fenster, Wunsch};
 use crate::hilfsmodelle::{self, Aufgabe};
 use crate::kern::{Befehl, Geteilt, Steuerung, Zustand};
 use crate::kodierung::url_dekodieren;
-use crate::{konfig, netz, weiche};
+use crate::protokoll::Zeile;
+use crate::{konfig, netz, speicher, weiche};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -52,7 +53,7 @@ impl Api {
             ("GET", "/health") => Ok(json!({"status": "ok"})),
             ("GET", "/protokoll") => {
                 let ab = z.protokoll.len().saturating_sub(60);
-                let zeilen: Vec<&String> = z.protokoll.iter().skip(ab).map(|(t, _)| t).collect();
+                let zeilen: Vec<&str> = z.protokoll.iter().skip(ab).map(Zeile::ganz).collect();
                 Ok(json!({"ok": true, "zeilen": zeilen, "letzter_befehl": z.befehl}))
             }
             ("POST", "/wechsel" | "/switch" | "/start") => self.modell_starten(pfad == "/start", angaben, &z),
@@ -111,6 +112,7 @@ fn status(z: &Zustand) -> Value {
         "laeuft": z.laeuft,
         "bereit": z.bereit,
         "schlaeft": z.schlaeft,
+        "fortschritt": z.fortschritt,
         "pid": z.pid,
         "port": z.port,
         "modell": z.modell_id,
@@ -121,6 +123,8 @@ fn status(z: &Zustand) -> Value {
         "entladen_in_s": z.entladen_in,
         "tok_s_prompt": z.tok_prompt,
         "tok_s_ausgabe": z.tok_ausgabe,
+        // was Llama Control selbst reserviert hat
+        "eigener_speicher_mib": speicher::eigener().round(),
     })
 }
 

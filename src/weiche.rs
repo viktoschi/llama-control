@@ -1,6 +1,8 @@
-//! Weiche: OpenAI-kompatibler Eingang (Standard http://127.0.0.1:8098/v1) fuer LiteLLM und andere Programme.
+//! Weiche: Eingang (Standard http://127.0.0.1:8098/v1) fuer LiteLLM, Claude Code, Codex und andere Programme.
 //!   GET  /health, /v1/models
 //!   POST /v1/chat/completions, /v1/completions  → laedt das verlangte Modell bei Bedarf, reicht an llama-server weiter
+//!   POST /v1/messages, /v1/messages/count_tokens → dasselbe im Format von Claude
+//!   POST /v1/responses                         → dasselbe im neueren Format von OpenAI, das Codex benutzt
 //!   POST /v1/images/generations                → Bild ueber ComfyUI (FLUX); das Sprachmodell wird dafuer entladen
 //!   POST /v1/embeddings, /v1/rerank           → Hilfsmodelle auf der CPU, neben dem Sprachmodell
 //!   POST /nutzung                              → Verbrauchsmeldungen von LiteLLM
@@ -10,14 +12,17 @@
 use crate::comfy::{self, Auftrag, BildModell};
 use crate::hilfsmodelle::{self, Aufgabe};
 use crate::kern::{Art, Befehl, Geteilt, Steuerung};
+use crate::konfig::Modell;
 use crate::speicher::{self, Speicher};
 use crate::threads::sperren;
-use crate::{analyse, felder, konfig, litellm, netz, nutzung, startbefehl, system, zeit};
+use crate::{analyse, anpassung, felder, konfig, litellm, netz, nutzung, startbefehl, system, zeit};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use ureq::Body;
+use ureq::http::Response;
 
 /// immer nur ein Wechsel zwischen Sprachmodell und ComfyUI zur selben Zeit
 static GPU_SPERRE: Mutex<()> = Mutex::new(());
@@ -93,6 +98,18 @@ impl Drop for Laufend<'_> {
 pub fn ruhe() -> Option<MutexGuard<'static, ()>> {
     let sperre = GPU_SPERRE.try_lock().ok()?;
     (ANTWORTEN.zahl() == 0).then_some(sperre)
+}
+
+/// Haelt die Weiche fuer laengere Arbeiten an: wartet, bis keine Antwort mehr laeuft und nichts mehr wechselt.
+/// None, wenn `abbruch` vorher Schluss macht.
+pub fn anhalten(abbruch: impl Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
+    while !abbruch() {
+        if let Some(sperre) = ruhe() {
+            return Some(sperre);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    None
 }
 
 /// Auch Bilder mitzaehlen, die jemand in ComfyUI selbst rechnet. true, solange es rechnet.
@@ -206,13 +223,8 @@ fn behandeln(mut anfrage: tiny_http::Request, z: &Geteilt, kern: &Steuerung) {
     let antwort = match (anfrage.method().as_str(), ohne_v1) {
         ("GET", "" | "/health") => Ok(json!({"status": "ok"})),
         ("GET", "/models") => Ok(modellliste()),
-        ("POST", "/chat/completions" | "/completions") => {
-            let (rumpf, wert) = netz::rumpf(&mut anfrage);
-            match sprachmodell_bereit(&wert, z, kern) {
-                // `_laufend` haelt das Modell geladen, bis die Antwort ganz durchgereicht ist
-                Ok(_laufend) => return weiterreichen(anfrage, z.lesen().port, &format!("/v1{ohne_v1}"), &rumpf),
-                Err(absage) => Err(absage),
-            }
+        ("POST", "/chat/completions" | "/completions" | "/messages" | "/messages/count_tokens" | "/responses") => {
+            return unterhaltung(anfrage, &format!("/v1{ohne_v1}"), z, kern);
         }
         ("POST", "/embeddings") => return hilfsmodell(anfrage, Aufgabe::Embedding, z),
         ("POST", "/rerank" | "/reranking") => return hilfsmodell(anfrage, Aufgabe::Reranker, z),
@@ -230,13 +242,15 @@ fn behandeln(mut anfrage: tiny_http::Request, z: &Geteilt, kern: &Steuerung) {
 fn hilfsmodell(mut anfrage: tiny_http::Request, aufgabe: Aufgabe, z: &Geteilt) {
     let (rumpf, wert) = netz::rumpf(&mut anfrage);
     match hilfsmodelle::sicherstellen(aufgabe, ohne_vorsatz(felder::text(&wert, "model")), z) {
-        Ok(port) => weiterreichen(anfrage, port, aufgabe.pfad(), &rumpf),
+        Ok(port) => zurueckgeben(anfrage, fragen(port, aufgabe.pfad(), &rumpf)),
         Err((code, text)) => fehler(anfrage, code, &text),
     }
 }
 
 fn fehler(anfrage: tiny_http::Request, code: u16, text: &str) {
-    netz::antworten(anfrage, code, json!({"error": {"message": text, "type": "llama_control", "code": code}}).to_string());
+    // `type` ganz oben erwarten Programme, die mit Claude reden; die anderen lesen nur `error`
+    let fehler = json!({"type": "error", "error": {"message": text, "type": "llama_control", "code": code}});
+    netz::antworten(anfrage, code, fehler.to_string());
 }
 
 fn verbrauch_eintragen(anfrage: &mut tiny_http::Request) -> Result<Value, Absage> {
@@ -278,6 +292,44 @@ fn ohne_vorsatz(name: &str) -> &str {
 
 // ---------------------------------------------------------------- Sprachmodelle
 
+/// Frage an das Sprachmodell; llama-server versteht die Formate von OpenAI, Claude und Codex selbst.
+fn unterhaltung(mut anfrage: tiny_http::Request, pfad: &str, z: &Geteilt, kern: &Steuerung) {
+    let (rumpf, mut wert) = netz::rumpf(&mut anfrage);
+    // haelt das Modell geladen, bis die Antwort ganz durchgereicht ist
+    let _laufend = match sprachmodell_bereit(&wert, z, kern) {
+        Ok(laufend) => laufend,
+        Err((code, text)) => return fehler(anfrage, code, &text),
+    };
+    let jetzt = z.lesen();
+    let denken = !jetzt.befehl.contains("--reasoning off");
+    // unveraendert bleibt die Anfrage Zeichen fuer Zeichen, wie sie kam
+    let mut antwort = match anpassung::mit_denkstufe(&wert) && anpassung::denkstufe(&mut wert, &vorlage(jetzt.port), denken) {
+        true => fragen(jetzt.port, pfad, wert.to_string().as_bytes()),
+        false => fragen(jetzt.port, pfad, &rumpf),
+    };
+    if antwort.as_ref().is_ok_and(|a| a.status().as_u16() >= 400) && anpassung::systemtexte(&mut wert) {
+        antwort = fragen(jetzt.port, pfad, wert.to_string().as_bytes());
+    }
+    zurueckgeben(anfrage, antwort);
+}
+
+/// Was die Chat-Vorlage des geladenen Modells kann
+fn vorlage(port: u16) -> Value {
+    let angaben = netz::agent_lokal(Duration::from_secs(5)).get(&format!("http://127.0.0.1:{port}/props")).call();
+    netz::json(angaben).map(|mut a| a["chat_template_caps"].take()).unwrap_or_default()
+}
+
+/// Claude Code und Codex fragen nebenher auch nach Modellen ihrer Anbieter, etwa fuer Ueberschriften
+fn vom_anbieter(id: &str) -> bool {
+    ["claude", "gpt-", "codex"].iter().any(|anbieter| id.starts_with(anbieter))
+}
+
+/// Das geladene Modell, sonst das zuletzt benutzte
+fn ersatzmodell(z: &Geteilt) -> Option<Modell> {
+    let finden = |id: Option<String>| konfig::modell_finden(&id?).ok();
+    finden(z.lesen().modell_id).or_else(|| finden(konfig::einstellungen_laden().modell))
+}
+
 /// Wartet, bis das verlangte Modell im llama-server bereit ist; laedt es bei Bedarf.
 /// Die Antwort gilt ab hier als laufend, noch bevor die GPU-Sperre frei wird: kein Wechsel kommt dazwischen.
 fn sprachmodell_bereit(anfrage: &Value, z: &Geteilt, kern: &Steuerung) -> Result<Laufend<'static>, Absage> {
@@ -285,8 +337,15 @@ fn sprachmodell_bereit(anfrage: &Value, z: &Geteilt, kern: &Steuerung) -> Result
         return Err((400, "Feld `model` fehlt.".into()));
     };
     let id = ohne_vorsatz(name);
-    let modell = konfig::modell_finden(id).map_err(|_| (404, format!("Unbekanntes Modell `{id}`.")))?;
+    let unbekannt = || (404, format!("Unbekanntes Modell `{id}`."));
+    let verlangt = konfig::modell_finden(id).ok();
+    if verlangt.is_none() && !vom_anbieter(id) {
+        return Err(unbekannt());
+    }
     let _sperre = sperren(&GPU_SPERRE);
+    // erst jetzt nachsehen: Bis eben kann noch ein Wechsel gelaufen sein
+    let modell = verlangt.or_else(|| ersatzmodell(z)).ok_or_else(unbekannt)?;
+    let id = modell.id.as_str();
     let jetzt = z.lesen();
     if !(jetzt.laeuft && jetzt.modell_id.as_deref() == Some(id)) {
         wechsel_vorbereiten(&format!("Laden von {}", modell.anzeige()), z)?;
@@ -308,12 +367,13 @@ fn sprachmodell_bereit(anfrage: &Value, z: &Geteilt, kern: &Steuerung) -> Result
     Err((503, format!("`{id}` wurde in 10 Minuten nicht bereit.")))
 }
 
-/// Reicht die Anfrage an den llama-server weiter und streamt die Antwort Stueck fuer Stueck zurueck.
-fn weiterreichen(anfrage: tiny_http::Request, port: u16, pfad: &str, rumpf: &[u8]) {
-    // ohne Gesamtgrenze: lange Antworten brauchen ihre Zeit
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().http_status_as_error(false).timeout_connect(Some(Duration::from_secs(10))).build().into();
-    let antwort = match agent.post(&format!("http://127.0.0.1:{port}{pfad}")).header("Content-Type", "application/json").send(rumpf) {
+fn fragen(port: u16, pfad: &str, rumpf: &[u8]) -> Result<Response<Body>, ureq::Error> {
+    netz::agent_geduldig().post(&format!("http://127.0.0.1:{port}{pfad}")).header("Content-Type", "application/json").send(rumpf)
+}
+
+/// Streamt die Antwort des llama-servers Stueck fuer Stueck an das Programm zurueck, das gefragt hat
+fn zurueckgeben(anfrage: tiny_http::Request, antwort: Result<Response<Body>, ureq::Error>) {
+    let antwort = match antwort {
         Ok(a) => a,
         Err(e) => return fehler(anfrage, 502, &format!("llama-server nicht erreichbar: {e}")),
     };
