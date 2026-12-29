@@ -59,11 +59,12 @@ pub fn bauen(modell: &Modell, a: &Analyse, p: &Profil, plan: &Plan, e: &Einstell
         add(&[&"--lazy-mode", &if p.engram_ablage == "ram" { "off" } else { "on" }]);
         add(&[&"-ot", &"per_layer_token_embd=CPU"]);
     }
-    // Ganz auf der GPU: ohne mmap laden, sonst bleibt die Modelldatei im RAM eingeblendet.
-    // Im Cache-Modus liegen die Experten bewusst eingeblendet im RAM (mmap).
+    // Im Cache-Modus liegen die Experten bewusst eingeblendet im RAM (mmap). Sonst bliebe die Modelldatei dort nur im Weg,
+    // deshalb laedt sie direkt (dio), auch am Zwischenspeicher von Windows vorbei: Sie wuerde daraus die Engram-Zeilen
+    // verdraengen, und jede Antwort muesste sie wieder von der SSD lesen.
     let nur_cpu = plan.modus == Modus::Cpu;
     let mmap = plan.modus == Modus::Cache || (q.ngl < 999 && !nur_cpu);
-    add(&[&"--load-mode", &if mmap { "mmap" } else { "none" }]);
+    add(&[&"--load-mode", &if mmap { "mmap" } else { "dio" }]);
     add(&[&"--cache-ram", &p.cache_ram_mib, &"-lv", &4]);
     if nur_cpu {
         add(&[&"-dev", &"none"]);
@@ -131,7 +132,7 @@ mod tests {
         let a = Analyse { experten_mib: 10_000.0, ..Default::default() };
         let text = |p: &Profil, plan: &Plan| als_text(Path::new(r"C:\l.exe"), &bauen(&modell, &a, p, plan, &Einstellungen::default()));
         let t = text(&p, &Plan { bild_an: true, ..Default::default() });
-        assert!(t.starts_with(r#""C:\l.exe" -m "D:\mein modell.gguf" --load-mode none --cache-ram 2048"#), "{t}");
+        assert!(t.starts_with(r#""C:\l.exe" -m "D:\mein modell.gguf" --load-mode dio --cache-ram 2048"#), "{t}");
         assert!(t.contains("--mmproj b.gguf --no-mmproj-offload --temp 0.8 --top-p 0.95"), "{t}");
         assert!(t.ends_with(r#"--seed -1 -n -1 --x "a b""#), "{t}");
         assert!(t.contains("--port 8080 ") && t.contains("--cors-origins http://host.docker.internal:8080 "), "{t}");
@@ -166,7 +167,7 @@ mod tests {
         assert!(!t.contains("--mcp-servers-json") && !t.contains("--tools"), "{t}");
 
         let t = text(&p, &Plan { modus: Modus::Cpu, ..Default::default() });
-        assert!(t.contains("--load-mode none") && t.contains("-dev none -ngl 0 --fit off"), "{t}");
+        assert!(t.contains("--load-mode dio") && t.contains("-dev none -ngl 0 --fit off"), "{t}");
 
         p.denken = false;
         let t = text(&p, &Plan { modus: Modus::Cache, cache_mib: 5000.0, mtp_an: true, ..Default::default() });

@@ -289,7 +289,12 @@ Vor dem Packen laufen `cargo test` und `LlamaControl.exe --plan` als Selbsttest.
 | alles auf GPU, `--load-mode none`, `--cache-ram 2048` | 22,1 GB | **2 GB** | **110 tok/s** |
 
 - `--lazy-mode` braucht kein mmap (llama.cpp `llama-model-loader.cpp`, Kommentar bei Zeile 1592). Mit mmap
-  bleibt die 19-GB-Datei nach dem Hochladen im RAM eingeblendet. Deshalb im GPU-Modus `--load-mode none`.
+  bleibt die 19-GB-Datei nach dem Hochladen im RAM eingeblendet. Deshalb lädt der GPU-Modus ohne mmap.
+- Seit 29.12.2026 `--load-mode dio` statt `none` (gemessen mit b13792): Mit `none` läuft die Modelldatei durch den
+  Zwischenspeicher von Windows und verdrängt dort die Engram-Zeilen. Dieselben Fragen nach einem Neustart: 117 statt
+  87 tok/s. Der Start dauerte im Schnitt 23 statt 53 s, auf einer SSD mit stark schwankendem Tempo.
+- MTP mit Tiefe 2 bringt rund 20 bis 30 % mehr Tempo und braucht 0,9 GB mehr GPU. Tiefe 1 ist langsamer als ganz ohne,
+  Tiefe 3 schwankt stark.
 - llama.cpp hält sonst bis zu **8 GB Prompt-Cache im RAM** (`--cache-ram`, Standard 8192). Profilwert jetzt 2048.
 - `--moe-cache-cpu-share 0.90` aus dem Reddit-Post gilt für einen kleinen Cache. Fasst der Cache fast alle
   Experten, setzt die Steuerung 0.
