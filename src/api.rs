@@ -123,6 +123,9 @@ fn status(z: &Zustand) -> Value {
         "entladen_in_s": z.entladen_in,
         "tok_s_prompt": z.tok_prompt,
         "tok_s_ausgabe": z.tok_ausgabe,
+        "gpu_grad": z.karte.map(|k| k.grad),
+        "gpu_watt": z.karte.and_then(|k| k.watt).map(f64::round),
+        "gpu_ausgelastet_prozent": z.karte.map(|k| k.last),
         // was Llama Control selbst reserviert hat
         "eigener_speicher_mib": speicher::eigener().round(),
     })

@@ -19,7 +19,7 @@ pub struct Einstellungen {
     pub auto_wechsel: bool,
     /// Modell nach so vielen Minuten ohne Anfrage entladen; 0 = nie
     pub entladen_nach_min: u32,
-    /// dasselbe fuer ComfyUI, gezaehlt ab dem letzten Bild; 0 = nie
+    /// dasselbe fuer ComfyUI und audio.cpp, gezaehlt ab dem letzten Auftrag; 0 = nie
     pub comfy_entladen_nach_min: u32,
     /// llama-server mit Websuche starten; die Suchanfragen gehen an Exa
     pub websuche: bool,
@@ -39,9 +39,17 @@ pub struct Einstellungen {
     pub schnellchat_taste: String,
     /// LiteLLM mit der Steuerung starten
     pub litellm: bool,
+    /// erst mit der ersten Anfrage, und nach einer Weile ohne Anfragen wieder beenden
+    pub litellm_bei_bedarf: bool,
     pub litellm_port: u16,
     /// LiteLLM-Versionen, die hier nicht gestartet sind; sie werden nicht mehr empfohlen
     pub litellm_gescheitert: Vec<String>,
+    /// Adresse von audio.cpp fuer Browser und Programme
+    pub audio_port: u16,
+    /// audio.cpp rechnet nur mit dem Prozessor
+    pub audio_cpu: bool,
+    /// Stimme je Modell; sie gilt auch, wenn ein Programm keine nennt
+    pub stimmen: BTreeMap<String, String>,
     /// Info-Symbole und Einfuehrungen zeigen
     pub hilfe: bool,
     /// Reiter, deren Einfuehrung mit „Verstanden“ geschlossen wurde
@@ -50,6 +58,9 @@ pub struct Einstellungen {
     pub llama_ordner: String,
     pub modell_ordner: String,
     pub litellm_ordner: String,
+    pub audio_ordner: String,
+    /// leer = `models` im Ordner von audio.cpp
+    pub audio_modelle: String,
 }
 
 impl Default for Einstellungen {
@@ -71,13 +82,19 @@ impl Default for Einstellungen {
             schnellchat: false,
             schnellchat_taste: String::new(),
             litellm: true,
+            litellm_bei_bedarf: false,
             litellm_port: 4000,
             litellm_gescheitert: Vec::new(),
+            audio_port: 8097,
+            audio_cpu: false,
+            stimmen: BTreeMap::new(),
             hilfe: true,
             hilfe_gelesen: Vec::new(),
             llama_ordner: String::new(),
             modell_ordner: String::new(),
             litellm_ordner: String::new(),
+            audio_ordner: String::new(),
+            audio_modelle: String::new(),
         }
     }
 }

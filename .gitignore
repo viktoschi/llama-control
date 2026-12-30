@@ -12,6 +12,7 @@ bilder.json
 /updates
 /vergleiche.json
 /download.json
+/download_comfy.json
 einstellungen.json
 messwerte.json
 nutzung.json
@@ -23,6 +24,7 @@ nutzung.json
 
 # Was Llama Control selbst installiert, und der Standardordner fuer Modelle
 /llama.cpp/
+/audio.cpp/
 /ComfyUI_windows_portable/
 /modelle/
 /arbeitsordner/

@@ -64,7 +64,12 @@ impl App {
 
     /// Woher Modelle kommen: dieselben Abschnitte hier und bei der Einrichtung
     pub(super) fn modellquellen(&mut self, ui: &mut egui::Ui) {
-        self.download_karte(ui);
+        if self.bibliothek.download.stand().is_none() {
+            self.fertig_karte(ui);
+        }
+        if download_karte(ui, &self.bibliothek.download) {
+            self.dialog = Some(Dialog::DownloadVerwerfen(self.bibliothek.download.clone()));
+        }
         self.im_ordner(ui);
         self.im_netz(ui);
     }
@@ -165,42 +170,7 @@ impl App {
         self.bibliothek.fertig = Some((modell.id.clone(), modell.anzeige().to_string()));
     }
 
-    /// Der laufende Download oder das Modell, das eben fertig wurde
-    fn download_karte(&mut self, ui: &mut egui::Ui) {
-        let Some(s) = self.bibliothek.download.stand() else { return self.fertig_karte(ui) };
-        let download = &self.bibliothek.download;
-        karte(ui, |ui| {
-            ui.horizontal(|ui| {
-                let breite = ui.available_width() - 280.0;
-                gekuerzt(ui, fett(&s.titel).size(17.0), breite);
-                rechts(ui, |ui| match &s.lage {
-                    Lage::Laeuft(_) => {
-                        if knopf(ui, true, Some(symbol::STOPP), "Anhalten").clicked() {
-                            download.anhalten();
-                        }
-                    }
-                    Lage::Angehalten(_) => {
-                        if hauptknopf(ui, true, symbol::HERUNTERLADEN, "Weiterladen").clicked() {
-                            download.fortsetzen();
-                        }
-                        if knopf(ui, true, Some(symbol::PAPIERKORB), "Verwerfen").clicked() {
-                            self.dialog = Some(Dialog::DownloadVerwerfen);
-                        }
-                    }
-                    Lage::Fertig => {}
-                });
-            });
-            ui.add(fortschrittsbalken(s.anteil()));
-            hinweis(ui, s.text());
-            match s.lage {
-                Lage::Laeuft(Some(text)) => _ = hinweis(ui, text),
-                Lage::Angehalten(Some(grund)) => _ = meldung(ui, Ton::Warnung, grund),
-                _ => {}
-            }
-        });
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
-    }
-
+    /// Das Modell, das eben fertig wurde
     fn fertig_karte(&mut self, ui: &mut egui::Ui) {
         let Some((id, name)) = &self.bibliothek.fertig else { return };
         let nr = self.daten.modelle.iter().position(|m| m.id == *id);
@@ -227,7 +197,7 @@ impl App {
             let wie = if matches!(s.lage, Lage::Angehalten(_)) { "angehalten" } else { "lädt" };
             let text = format!("{} · {wie} · {:.0} %", s.titel, (s.anteil() * 100.0).floor());
             ui.add(egui::Label::new(egui::RichText::new(text).small().weak()).truncate());
-            ui.add(fortschrittsbalken(s.anteil()));
+            fortschrittsbalken(ui, s.anteil(), f32::INFINITY);
             ui.add_space(4.0);
         });
         let id = ui.make_persistent_id("download");
@@ -236,6 +206,41 @@ impl App {
             self.modelle_hinzufuegen();
         }
     }
+}
+
+/// Der laufende Download, wenn es einen gibt; true nach einem Klick auf „Verwerfen“
+pub(super) fn download_karte(ui: &mut egui::Ui, download: &Download) -> bool {
+    let Some(s) = download.stand() else { return false };
+    let mut verwerfen = false;
+    karte(ui, |ui| {
+        ui.horizontal(|ui| {
+            let breite = ui.available_width() - 280.0;
+            gekuerzt(ui, fett(&s.titel).size(17.0), breite);
+            rechts(ui, |ui| match &s.lage {
+                Lage::Laeuft(_) => {
+                    if knopf(ui, true, Some(symbol::STOPP), "Anhalten").clicked() {
+                        download.anhalten();
+                    }
+                }
+                Lage::Angehalten(_) => {
+                    if hauptknopf(ui, true, symbol::HERUNTERLADEN, "Weiterladen").clicked() {
+                        download.fortsetzen();
+                    }
+                    verwerfen = knopf(ui, true, Some(symbol::PAPIERKORB), "Verwerfen").clicked();
+                }
+                Lage::Fertig => {}
+            });
+        });
+        fortschrittsbalken(ui, s.anteil(), f32::INFINITY);
+        hinweis(ui, s.text());
+        match s.lage {
+            Lage::Laeuft(Some(text)) => _ = hinweis(ui, text),
+            Lage::Angehalten(Some(grund)) => _ = meldung(ui, Ton::Warnung, grund),
+            _ => {}
+        }
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
+    verwerfen
 }
 
 /// Warum Embedding und Reranker hier nicht zur Auswahl stehen

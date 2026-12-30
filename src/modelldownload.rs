@@ -1,7 +1,7 @@
 //! Modelle herunterladen: Dateien mit vielen GB, die nach einem Abbruch der Verbindung, im Standby oder nach einem
-//! Neustart dort weitermachen, wo sie aufgehoert haben. Es laeuft immer nur ein Download.
+//! Neustart dort weitermachen, wo sie aufgehoert haben. Es laeuft immer nur ein Sprachmodell und eine Vorlage von ComfyUI.
 //!
-//! Der Auftrag steht in download.json, bis das Modell in der Liste ist. Bis alles da und geprueft ist, heissen die Dateien
+//! Der Auftrag steht in download.json (download_comfy.json), bis das Modell in der Liste ist. Bis alles da und geprueft ist, heissen die Dateien
 //! „….gguf.teil“; so haelt niemand ein halbes Modell fuer ein ganzes.
 
 use crate::kern::{Art, Geteilt};
@@ -28,7 +28,7 @@ pub struct Auftrag {
     /// so heisst er, solange er laeuft
     pub titel: String,
     pub ordner: PathBuf,
-    /// zuerst das Modell oder sein erster Teil
+    /// zuerst das Modell oder sein erster Teil; der Name darf mit einem Unterordner beginnen
     pub dateien: Vec<Paket>,
     /// Name in der Liste; None = wie die Datei
     pub name: Option<String>,
@@ -178,7 +178,7 @@ impl Abbruch {
     }
 }
 
-/// Der eine Download, den sich Fenster und Arbeit teilen
+/// Ein Download, den sich Fenster und Arbeit teilen
 #[derive(Clone)]
 pub struct Download {
     innen: Arc<Mutex<Innen>>,
@@ -320,7 +320,9 @@ impl Download {
 
     fn alles_laden(&self) -> Result<(), Abbruch> {
         let Merkzettel { auftrag: a, fertig, gesichert, .. } = sperren(&self.innen).offen.clone().unwrap_or_default();
-        std::fs::create_dir_all(&a.ordner).map_err(Abbruch::platte)?;
+        for ordner in a.dateien.iter().filter_map(|d| a.ziel(d).parent().map(Path::to_path_buf)) {
+            std::fs::create_dir_all(ordner).map_err(Abbruch::platte)?;
+        }
         // Hat inzwischen jemand eine fertige Datei geloescht, geht es bei ihr weiter
         let da = a.dateien.iter().take(fertig).take_while(|d| a.ziel(d).exists() || a.halbe_datei(d).exists()).count();
         let mut gesichert = if da == fertig { gesichert } else { 0 };
@@ -519,10 +521,10 @@ impl Halb {
 }
 
 /// Haelt den PC wach, solange es diesen Wert gibt; der Bildschirm darf ausgehen
-struct Wach;
+pub struct Wach;
 
 impl Wach {
-    fn halten() -> Wach {
+    pub fn halten() -> Wach {
         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
         Wach
     }
@@ -738,6 +740,35 @@ mod tests {
         std::fs::write(&ziel, &modell).unwrap();
         d.starten(u.auftrag(vec![paket("m.gguf", "http://127.0.0.1:9/", &modell)])).unwrap();
         assert_eq!(ende(&d), Lage::Fertig);
+    }
+
+    /// Die Dateien einer Vorlage von ComfyUI verteilen sich auf Unterordner; was dort schon liegt, bleibt
+    #[test]
+    fn dateien_in_unterordnern() {
+        let u = Umgebung::neu("unterordner");
+        let modell = inhalt(5000);
+        let (url, _) = wackliger_server(modell.clone(), usize::MAX, true);
+        let vae = u.ordner.join("modell").join("vae");
+        std::fs::create_dir_all(&vae).unwrap();
+        std::fs::write(vae.join("fremd.safetensors"), "x").unwrap();
+        let d = u.download();
+        let auftrag = || u.auftrag(vec![paket(r"vae\a.safetensors", &url, &modell), paket(r"loras\b.safetensors", &url, &modell)]);
+        d.starten(auftrag()).unwrap();
+        assert_eq!(ende(&d), Lage::Fertig);
+        d.abholen().unwrap();
+        for datei in [r"vae\a.safetensors", r"loras\b.safetensors"] {
+            assert_eq!(std::fs::read(u.ordner.join("modell").join(datei)).unwrap(), modell, "{datei}");
+        }
+        // beim Aufgeben verschwindet nur, was halb da ist
+        std::fs::remove_file(vae.join("a.safetensors")).unwrap();
+        let mut weg = auftrag();
+        weg.dateien[0].url = "http://127.0.0.1:9/".into();
+        d.starten(weg).unwrap();
+        ende(&d);
+        d.verwerfen();
+        let rest: Vec<String> = system::dateien_in(&vae).map(|p| system::name_klein(&p)).collect();
+        assert_eq!(rest, ["fremd.safetensors"]);
+        assert!(u.ordner.join("modell").join(r"loras\b.safetensors").exists());
     }
 
     #[test]

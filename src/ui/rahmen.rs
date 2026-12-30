@@ -4,7 +4,7 @@ use super::dienste::{Dienst, Lage};
 use super::elemente::*;
 use super::{Ansicht, App, hilfe};
 use crate::kern::{self, Art, Zustand};
-use crate::{comfy, konfig, litellm, protokoll, system, weiche, zeit};
+use crate::{audio, comfy, konfig, litellm, platz, protokoll, system, zeit};
 use eframe::egui::{self, RichText, Vec2};
 
 // Platz in der Kopfzeile: Name, eine Speicheranzeige und die beiden Knoepfe, je mit Abstand
@@ -19,7 +19,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_min_height(52.0);
             ui.spacing_mut().item_spacing.x = 4.0;
-            let reiter = self.reiter(z).map(|(a, stand)| (a, Hauptreiter::neu(ui, a.name(), self.ansicht == a, &stand)));
+            // in einem schmalen Fenster bekommen lange Modellnamen weniger Platz
+            let textbreite = if ui.available_width() < 1150.0 { 150.0 } else { 190.0 };
+            let reiter = self.reiter(z).map(|(a, stand)| (a, Hauptreiter::neu(ui, a.name(), self.ansicht == a, &stand, textbreite)));
             // Was neben Reiter und Knoepfe nicht passt, faellt weg: erst der Name, dann RAM, dann GPU
             let frei = ui.available_width() - reiter.iter().map(|(_, r)| r.breite + 4.0).sum::<f32>() - KNOEPFE;
             if frei > 2.0 * SPEICHER + NAME {
@@ -60,7 +62,7 @@ impl App {
     }
 
     /// Die Hauptreiter mit dem Zustand, der unter ihrem Namen steht
-    fn reiter(&self, z: &Zustand) -> [(Ansicht, ReiterStand); 4] {
+    fn reiter(&self, z: &Zustand) -> [(Ansicht, ReiterStand); 5] {
         let stand = |ton, text: &str, update| ReiterStand { ton: Some(ton), text: text.into(), update };
         let modell = match (z.laeuft, z.bereit) {
             (true, true) if z.schlaeft => stand(Ton::Aus, "schläft, GPU frei", None),
@@ -75,20 +77,33 @@ impl App {
         };
         let update = self.selbst.update().or_else(|| self.llamacpp.update());
         let llamacpp = ReiterStand { ton: None, text: format!("llama.cpp {}", self.llamacpp.version()), update };
-        let litellm = dienst(litellm::pid().is_some(), litellm::eingerichtet(), self.dienste.litellm.update());
+        let litellm = match litellm::pid().is_none() && litellm::bedarf::wartet() {
+            true => stand(Ton::Aus, "bei Bedarf", self.dienste.litellm.update()),
+            false => dienst(litellm::pid().is_some(), litellm::eingerichtet(), self.dienste.litellm.update()),
+        };
         let update = self.dienste.comfy.update();
         let comfy = match self.dienste.comfy.lage() {
             Lage::Startet => stand(Ton::Warnung, "startet …", None),
-            Lage::Bereit => match weiche::comfy_modell(&z.speicher) {
+            Lage::Bereit => match platz::comfy_modell(&z.speicher) {
                 Some((name, _)) => stand(Ton::Gut, &name, update),
                 None => stand(Ton::Gut, "läuft, kein Modell", update),
             },
-            Lage::Aus => dienst(false, comfy::eingerichtet(), update),
+            Lage::Aus => match self.dienste.vorlagen.prozent() {
+                Some(p) => stand(Ton::Warnung, &format!("lädt {p} %"), update),
+                None => dienst(false, comfy::eingerichtet(), update),
+            },
+        };
+        let update = self.dienste.audio.update();
+        let audio = match self.dienste.audio.geladener_name() {
+            Some(name) => stand(Ton::Gut, &name, update),
+            None if audio::port().is_some() => stand(Ton::Gut, "läuft, kein Modell", update),
+            None => dienst(audio::pid().is_some(), audio::eingerichtet(), update),
         };
         [
             (Ansicht::Modelle, modell),
             (Ansicht::Dienst(Dienst::LiteLLM), litellm),
             (Ansicht::Dienst(Dienst::ComfyUI), comfy),
+            (Ansicht::Dienst(Dienst::AudioCpp), audio),
             (Ansicht::Einstellungen, llamacpp),
         ]
     }
@@ -156,16 +171,26 @@ impl App {
                 (None, Some(zeile)) => (zeile.ganz(), farbe_von(zeile.art)),
                 _ => ("", f.text_leise),
             };
-            let breite = (ui.available_width() - 230.0).max(100.0);
+            let breite = (ui.available_width() - if z.karte.is_some() { 370.0 } else { 230.0 }).max(100.0);
             ui.allocate_ui(Vec2::new(breite, 32.0), |ui| {
                 ui.add(egui::Label::new(RichText::new(text).small().color(farbe)).truncate());
             });
             rechts(ui, |ui| {
                 if let Some(m) = &z.api_meldung {
-                    return meldung(ui, Ton::Warnung, m);
+                    meldung(ui, Ton::Warnung, m);
+                    return;
                 }
                 hinweis(ui, format!("Weiche {} · API {}", self.einst.weiche_port, z.api_port))
-                    .on_hover_text("Ports auf diesem PC: Weiche für OpenAI-kompatible Programme, API zum Steuern von Llama Control")
+                    .on_hover_text("Ports auf diesem PC: Weiche für OpenAI-kompatible Programme, API zum Steuern von Llama Control");
+                if let Some(k) = &z.karte {
+                    let (farbe, mehr) = match k.gedrosselt {
+                        true => (f.warnung, "\nSie ist zu heiß und rechnet deshalb langsamer."),
+                        false => (f.text_leise, ""),
+                    };
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(format!("GPU {}", k.kurz())).small().color(farbe))
+                        .on_hover_text(format!("Temperatur und Leistung der Grafikkarte, zu {} % ausgelastet{mehr}", k.last));
+                }
             });
         });
     }

@@ -6,7 +6,7 @@ use super::ordner::{OrdnerWahl, Zweck};
 use crate::kern::{Art, Befehl, Geteilt, Steuerung};
 use crate::llamacpp::{self, Aenderung, Fassung};
 use crate::vorgang::{Ergebnis, Vorgang};
-use crate::{hilfsmodelle, konfig, threads};
+use crate::{hilfsmodelle, konfig, pakete, threads, zeit};
 use eframe::egui;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -136,7 +136,7 @@ impl LlamaCpp {
     /// Laden, Server anhalten, entpacken, ein angehaltenes Modell wieder starten
     fn laden_und_installieren(&self, f: Fassung, v: &Vorgang) -> Ergebnis {
         const FRIST: Duration = Duration::from_secs(60);
-        let pakete = llamacpp::herunterladen(&f, v)?;
+        let pakete = pakete::alle_holen(&f.pakete, v)?;
         let build = f.build;
         let vorher = self.stand().lokal.filter(|b| *b != build);
         v.schritt(format!("llama.cpp b{build} wird installiert …"));
@@ -153,7 +153,7 @@ impl LlamaCpp {
         let mut zurueck = None;
         if startet_nicht && let Some(alt) = vorher {
             self.z.log(format!("llama.cpp b{build} startet nicht, zurück auf b{alt}"), Art::Warn);
-            let alte = llamacpp::fassung(alt).and_then(|f| llamacpp::herunterladen(&f, v));
+            let alte = llamacpp::fassung(alt).and_then(|f| pakete::alle_holen(&f.pakete, v));
             let _ = alte.and_then(|p| llamacpp::installieren(&p));
             self.lokal_lesen();
             zurueck = self.installiert().then_some(alt);
@@ -221,7 +221,11 @@ impl LlamaCpp {
                 ui.label(fett(self.version()));
                 match (&neueste, update) {
                     (Some(n), Some(b)) => {
-                        hinweis(ui, format!("b{b} ist verfügbar")).on_hover_text(format!("vom {} · {}", n.datum, n.variante));
+                        hinweis(ui, format!("b{b} ist verfügbar")).on_hover_text(format!(
+                            "vom {} · {}",
+                            zeit::deutsch(&n.datum),
+                            n.variante
+                        ));
                     }
                     (Some(_), None) if lokal.is_some() => {
                         hinweis(ui, "aktuell");
@@ -257,7 +261,7 @@ impl LlamaCpp {
             klappkarte(ui, "Was ist neu?", &format!("{} Änderungen", s.aenderungen.len()), false, |ui| {
                 for a in &s.aenderungen {
                     ui.horizontal(|ui| {
-                        hinweis(ui, &a.datum);
+                        hinweis(ui, zeit::deutsch(&a.datum));
                         ui.add(egui::Label::new(&a.text).truncate()).on_hover_text(format!("{}\n{}", a.text, a.autor));
                     });
                 }

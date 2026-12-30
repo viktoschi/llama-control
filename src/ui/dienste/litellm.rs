@@ -8,7 +8,7 @@ use crate::threads::{self, sperren};
 use crate::ui::elemente::*;
 use crate::ui::ordner::Zweck;
 use crate::vorgang::{Ergebnis, Vorgang};
-use crate::{felder, system};
+use crate::{felder, system, zeit};
 use eframe::egui;
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -104,17 +104,19 @@ impl Dienste {
         let pid = litellm::pid();
         let (ton, stand) = match pid {
             Some(p) => (Ton::Gut, format!("läuft unter http://127.0.0.1:{} · Prozess {p}", einst.litellm_port)),
+            None if litellm::bedarf::wartet() => (Ton::Aus, "startet mit der ersten Anfrage".into()),
             None => (Ton::Aus, "gestoppt".into()),
         };
         let frei = self.litellm.vorgang.frei();
         kopfzeile(ui, "LiteLLM", ton, &stand, |ui| {
-            let starten = if pid.is_some() {
-                if knopf(ui, frei, Some(symbol::STOPP), "Stopp").clicked() {
-                    litellm::anhalten(&self.z);
-                }
-                knopf(ui, frei, Some(symbol::NEU_LADEN), "Neu starten").clicked()
-            } else {
-                hauptknopf(ui, frei, symbol::START, "Starten").clicked()
+            let wartet = litellm::bedarf::wartet();
+            if (pid.is_some() || wartet) && knopf(ui, frei, Some(symbol::STOPP), "Stopp").clicked() {
+                litellm::anhalten(&self.z);
+            }
+            let starten = match (pid, wartet) {
+                (Some(_), _) => knopf(ui, frei, Some(symbol::NEU_LADEN), "Neu starten").clicked(),
+                (None, true) => knopf(ui, frei, Some(symbol::START), "Jetzt starten").clicked(),
+                (None, false) => hauptknopf(ui, frei, symbol::START, "Starten").clicked(),
             };
             if starten {
                 let z = self.z.clone();
@@ -192,6 +194,19 @@ impl Dienste {
             if schalter(ui, &mut mit, "LiteLLM mit Llama Control starten").changed() {
                 *einst = konfig::einstellungen_aendern(|e| e.litellm = mit);
             }
+            let mut bedarf = einst.litellm_bei_bedarf;
+            if schalter(ui, &mut bedarf, "Erst mit der ersten Anfrage starten").changed() {
+                einst.litellm_bei_bedarf = bedarf;
+                let z = self.z.clone();
+                threads::im_hintergrund(move || litellm::bei_bedarf_setzen(bedarf, &z));
+            }
+            let pause = litellm::bedarf::RUHE.as_secs() / 60;
+            hinweis(
+                ui,
+                format!(
+                    "Spart rund 450 MB Arbeitsspeicher, solange niemand fragt. Die erste Anfrage wartet dafür etwa 15 Sekunden, und nach {pause} Minuten ohne Anfrage endet LiteLLM wieder."
+                ),
+            );
         });
         self.litellm_version(ui);
     }
@@ -231,7 +246,7 @@ impl Dienste {
             }
             let gewaehlt = zeile(ui, "Version wählen", |ui| {
                 let eintrag = |v: &Version| {
-                    let mut text = format!("{}   {} ({} Tage)", v.nummer, v.datum, v.alter_tage);
+                    let mut text = format!("{}   {} ({} Tage)", v.nummer, zeit::deutsch(&v.datum), v.alter_tage);
                     for (wo, zusatz) in [(&empfohlen, "  empfohlen"), (&installiert, "  installiert")] {
                         if wo.as_ref() == Some(&v.nummer) {
                             text += zusatz;

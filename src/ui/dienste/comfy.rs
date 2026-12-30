@@ -7,7 +7,7 @@ use crate::threads::{self, sperren};
 use crate::ui::elemente::*;
 use crate::ui::ordner::Zweck;
 use crate::vorgang::Vorgang;
-use crate::{konfig, litellm, pakete, weiche};
+use crate::{konfig, litellm, pakete, platz, zeit};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -106,7 +106,7 @@ impl ComfyUi {
             threads::im_hintergrund(move || {
                 let ja = comfy::erreichbar(&comfy::einstellungen_laden().comfy_url);
                 if ja {
-                    weiche::comfy_beobachten();
+                    platz::comfy_beobachten();
                 }
                 let stoppbar = ja && comfy::prozess().is_some();
                 let mut e = sperren(&ziel);
@@ -143,7 +143,7 @@ impl Dienste {
     pub(super) fn comfy_kopf(&mut self, ui: &mut egui::Ui) {
         let url = comfy::einstellungen_laden().comfy_url;
         let lage = self.comfy.lage();
-        let geladen = || match weiche::comfy_modell(&self.z.lesen().speicher) {
+        let geladen = || match platz::comfy_modell(&self.z.lesen().speicher) {
             Some((name, true)) => format!("rechnet mit {name}"),
             Some((name, false)) => format!("{name} geladen"),
             None => "kein Modell geladen".into(),
@@ -164,10 +164,8 @@ impl Dienste {
                 }
                 return;
             }
-            let hilfe = format!(
-                "Öffnet die Oberfläche von ComfyUI unter {url}. Dort erzeugst du Bilder und findest Vorlagen samt Download der Modelle."
-            );
-            if lage == Lage::Bereit && hauptknopf(ui, true, symbol::CHAT, "Im Browser öffnen").on_hover_text(hilfe).clicked() {
+            let hilfe = format!("Öffnet die Oberfläche von ComfyUI unter {url}. Dort erzeugst du Bilder und Videos.");
+            if lage == Lage::Bereit && hauptknopf(ui, true, symbol::IM_BROWSER, "Im Browser öffnen").on_hover_text(hilfe).clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
             }
             let stopp = knopf(ui, self.comfy.stoppbar(), Some(symbol::STOPP), "Stopp");
@@ -176,7 +174,7 @@ impl Dienste {
             }
             if lage == Lage::Bereit && knopf(ui, vorgang.frei(), None, "Grafikspeicher freigeben").clicked() {
                 vorgang.starten("ComfyUI gibt Grafikspeicher frei …", |_| {
-                    weiche::comfy_entladen();
+                    platz::COMFY.abgeben();
                     Ok("Die Modelle in ComfyUI sind entladen.".into())
                 });
             }
@@ -233,7 +231,7 @@ impl Dienste {
             if let Some(f) = neueste.filter(|_| update.is_some()) {
                 zeile(ui, "Neueste", |ui| {
                     ui.label(fett(&f.version));
-                    hinweis(ui, format!("vom {}", f.datum));
+                    hinweis(ui, format!("vom {}", zeit::deutsch(&f.datum)));
                     ui.hyperlink_to("Neuerungen", &f.seite);
                 });
             }

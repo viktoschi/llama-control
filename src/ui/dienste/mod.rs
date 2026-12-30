@@ -1,8 +1,9 @@
-//! Ansichten von LiteLLM und ComfyUI. Hier: der gemeinsame Rahmen mit Unterreitern, Speichern und Protokoll.
-//! `litellm` und `comfy` zeigen Zustand, Version und Installation; jeder weitere Reiter hat seine eigene Datei.
+//! Ansichten von LiteLLM, ComfyUI und audio.cpp. Hier: der gemeinsame Rahmen mit Unterreitern, Speichern und Protokoll.
+//! `litellm`, `comfy` und `audio` zeigen Zustand, Version und Installation; jeder weitere Reiter hat seine eigene Datei.
 //! Formulare bearbeiten einen Entwurf (`entwuerfe`), bis jemand „Speichern“ klickt.
 
 mod anbieter;
+mod audio;
 mod bildmodelle;
 mod comfy;
 mod entwuerfe;
@@ -10,17 +11,22 @@ mod litellm;
 mod modelle;
 mod schluessel;
 mod startoptionen;
+mod tonmodelle;
 mod verbrauch;
+mod vorlagen;
 
+use self::audio::AudioCpp;
 use self::comfy::ComfyUi;
 pub use self::comfy::Lage;
 use self::entwuerfe::Entwuerfe;
 use self::litellm::LiteLlm;
+use self::vorlagen::Vorlagen;
 use super::elemente::*;
 use super::ordner::OrdnerWahl;
-use crate::kern::Geteilt;
+use crate::kern::{Geteilt, Steuerung};
 use crate::konfig::Einstellungen;
-use crate::{comfy as comfyui, litellm as proxy, prozess, system};
+use crate::modelldownload::Download;
+use crate::{audio as audiocpp, comfy as comfyui, litellm as proxy, prozess, system, threads};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -29,6 +35,7 @@ use std::time::Instant;
 pub enum Dienst {
     LiteLLM,
     ComfyUI,
+    AudioCpp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,6 +44,7 @@ enum Reiter {
     Modelle,
     Verbrauch,
     Anbieter,
+    Vorlagen,
     Bildmodelle,
     Startoptionen,
     Protokoll,
@@ -47,6 +55,7 @@ impl Dienst {
         match self {
             Dienst::LiteLLM => "LiteLLM",
             Dienst::ComfyUI => "ComfyUI",
+            Dienst::AudioCpp => "audio.cpp",
         }
     }
 
@@ -54,7 +63,8 @@ impl Dienst {
         use Reiter::*;
         match self {
             Dienst::LiteLLM => &[Uebersicht, Modelle, Anbieter, Verbrauch, Protokoll],
-            Dienst::ComfyUI => &[Uebersicht, Bildmodelle, Startoptionen, Protokoll],
+            Dienst::ComfyUI => &[Uebersicht, Vorlagen, Bildmodelle, Startoptionen, Protokoll],
+            Dienst::AudioCpp => &[Uebersicht, Protokoll],
         }
     }
 }
@@ -66,6 +76,7 @@ impl Reiter {
             Reiter::Modelle => "Modelle",
             Reiter::Verbrauch => "Verbrauch",
             Reiter::Anbieter => "Anbieter",
+            Reiter::Vorlagen => "Vorlagen",
             Reiter::Bildmodelle => "Bildmodelle",
             Reiter::Startoptionen => "Startoptionen",
             Reiter::Protokoll => "Protokoll",
@@ -79,6 +90,10 @@ pub struct Dienste {
     reiter: Reiter,
     pub litellm: LiteLlm,
     pub comfy: ComfyUi,
+    pub audio: AudioCpp,
+    pub vorlagen: Vorlagen,
+    /// Diesen angehaltenen Download will jemand aufgeben; die Rueckfrage stellt das Fenster
+    pub verwerfen: Option<Download>,
     entwuerfe: Entwuerfe,
     /// Zeitraum im Reiter „Verbrauch“
     verbrauch_tage: i64,
@@ -87,10 +102,13 @@ pub struct Dienste {
 }
 
 impl Dienste {
-    pub fn neu(z: Geteilt, ordner: OrdnerWahl) -> Dienste {
+    pub fn neu(z: Geteilt, kern: &Steuerung, ordner: OrdnerWahl) -> Dienste {
         Dienste {
             litellm: LiteLlm::neu(&z),
             comfy: ComfyUi::neu(&z),
+            audio: AudioCpp::neu(&z, kern),
+            vorlagen: Vorlagen::neu(&z),
+            verwerfen: None,
             z,
             ordner,
             reiter: Reiter::Uebersicht,
@@ -104,6 +122,9 @@ impl Dienste {
     pub fn auffrischen(&mut self) {
         self.entwuerfe.auffrischen();
         self.comfy.dateien_vergessen();
+        self.vorlagen.vergessen();
+        let z = self.z.clone();
+        threads::im_hintergrund(move || audiocpp::uebernehmen(&z));
     }
 
     #[cfg(debug_assertions)]
@@ -116,6 +137,7 @@ impl Dienste {
         let da = match dienst {
             Dienst::LiteLLM => proxy::eingerichtet(),
             Dienst::ComfyUI => comfyui::eingerichtet() || self.comfy.laeuft(),
+            Dienst::AudioCpp => audiocpp::eingerichtet(),
         };
         if !da {
             return self.installation(ui, dienst);
@@ -126,6 +148,7 @@ impl Dienste {
         match dienst {
             Dienst::LiteLLM => self.litellm_kopf(ui, einst),
             Dienst::ComfyUI => self.comfy_kopf(ui),
+            Dienst::AudioCpp => self.audio_kopf(ui),
         }
         self.reiterzeile(ui, dienst);
         // der Kopf bleibt stehen, nur der Inhalt scrollt
@@ -133,6 +156,7 @@ impl Dienste {
             match (self.reiter, dienst) {
                 (Reiter::Uebersicht, Dienst::LiteLLM) => self.litellm_uebersicht(ui, einst),
                 (Reiter::Uebersicht, Dienst::ComfyUI) => self.comfy_uebersicht(ui),
+                (Reiter::Uebersicht, Dienst::AudioCpp) => self.audio_uebersicht(ui, einst),
                 (Reiter::Protokoll, Dienst::LiteLLM) => {
                     self.protokoll(ui, &proxy::log_pfad());
                     klappkarte(ui, "config.yaml", "von Llama Control erzeugt, nur zum Lesen", false, |ui| {
@@ -140,12 +164,14 @@ impl Dienste {
                     });
                 }
                 (Reiter::Protokoll, Dienst::ComfyUI) => self.protokoll(ui, &comfyui::log_pfad()),
+                (Reiter::Protokoll, Dienst::AudioCpp) => self.protokoll(ui, &audiocpp::log_pfad()),
                 (Reiter::Modelle, _) => self.modelle(ui),
                 (Reiter::Verbrauch, _) => self.verbrauch(ui),
                 (Reiter::Anbieter, _) => {
                     self.anbieter(ui);
                     karte(ui, |ui| self.schluessel(ui));
                 }
+                (Reiter::Vorlagen, _) => self.vorlagen(ui),
                 (Reiter::Bildmodelle, _) => self.bildmodelle(ui),
                 (Reiter::Startoptionen, _) => self.startoptionen(ui),
             }
@@ -166,8 +192,12 @@ impl Dienste {
                 self.litellm_einrichten(ui, true);
             }
             Dienst::ComfyUI => {
-                hinweis(ui, "Erzeugt Bilder, auf Anfrage auch für andere Programme.");
+                hinweis(ui, "Erzeugt Bilder und Videos, Bilder auf Anfrage auch für andere Programme.");
                 self.comfy_einrichten(ui, true);
+            }
+            Dienst::AudioCpp => {
+                hinweis(ui, "Liest Texte vor, schreibt Gesprochenes mit und macht Musik, auf Anfrage auch für andere Programme.");
+                self.audio_einrichten(ui, true);
             }
         });
     }

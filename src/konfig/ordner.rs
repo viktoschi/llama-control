@@ -1,4 +1,4 @@
-//! Wo llama.cpp, die Modelle und LiteLLM liegen. Ohne eigene Angabe unterhalb von Llama Control selbst.
+//! Wo llama.cpp, die Modelle, LiteLLM und audio.cpp liegen. Ohne eigene Angabe unterhalb von Llama Control selbst.
 
 use super::{Einstellungen, daten_pfad, einstellungen_aendern, einstellungen_laden};
 use std::path::{Path, PathBuf};
@@ -9,12 +9,22 @@ struct Ordner {
     llama: PathBuf,
     modelle: PathBuf,
     litellm: PathBuf,
+    audio: PathBuf,
+    audio_modelle: PathBuf,
 }
 
 impl Ordner {
     fn aus(e: &Einstellungen) -> Ordner {
         let modelle = if e.modell_ordner.is_empty() { daten_pfad("modelle") } else { PathBuf::from(&e.modell_ordner) };
-        Ordner { llama: ordner_finden(&e.llama_ordner, "llama.cpp"), modelle, litellm: ordner_finden(&e.litellm_ordner, "litellm") }
+        let audio = ordner_finden(&e.audio_ordner, "audio.cpp");
+        let audio_modelle = if e.audio_modelle.is_empty() { audio.join("models") } else { PathBuf::from(&e.audio_modelle) };
+        Ordner {
+            llama: ordner_finden(&e.llama_ordner, "llama.cpp"),
+            modelle,
+            litellm: ordner_finden(&e.litellm_ordner, "litellm"),
+            audio,
+            audio_modelle,
+        }
     }
 }
 
@@ -49,6 +59,16 @@ pub fn modell_ordner() -> PathBuf {
 /// venv, Konfiguration und Schluessel von LiteLLM
 pub fn litellm_ordner() -> PathBuf {
     ordner().litellm
+}
+
+/// Ordner mit audiocpp_server.exe
+pub fn audio_ordner() -> PathBuf {
+    ordner().audio
+}
+
+/// Hier liegen die Modelle von audio.cpp
+pub fn audio_modelle() -> PathBuf {
+    ordner().audio_modelle
 }
 
 /// Hier darf der Chat lesen und schreiben, wenn er auf einen Ordner beschraenkt ist

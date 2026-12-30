@@ -3,7 +3,8 @@
 
 use crate::threads;
 use serde_json::{Value, json};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 use ureq::config::Config;
@@ -52,6 +53,20 @@ impl Resolver for Namen {
         gefunden.take(16).for_each(|a| adressen.push(a)); // mehr passen nicht hinein
         if adressen.is_empty() { Err(Error::HostNotFound) } else { Ok(adressen) }
     }
+}
+
+/// Nimmt unter dieser Adresse jemand Verbindungen an? Wo niemand lauscht, versucht Windows es zwei Sekunden lang und sagt
+/// erst dann ab, sogar auf 127.0.0.1. Wer lauscht, antwortet dort sofort, auch wenn er gerade rechnet.
+pub fn lauscht(url: &str) -> bool {
+    let ziel = url.parse::<Uri>().ok().and_then(|u| DefaultResolver::host_and_port(u.scheme()?, u.authority()?));
+    let adressen = ziel.and_then(|z| z.to_socket_addrs().ok()).into_iter().flatten();
+    adressen.take(2).any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(300)).is_ok())
+}
+
+/// Ein Port, den gerade niemand benutzt
+pub fn freier_port() -> u16 {
+    let lauscher = std::net::TcpListener::bind("127.0.0.1:0");
+    lauscher.and_then(|l| l.local_addr()).map_or(0, |a| a.port())
 }
 
 /// Rumpf einer Antwort als JSON
@@ -123,6 +138,59 @@ pub fn rumpf(anfrage: &mut tiny_http::Request) -> (Vec<u8>, Value) {
     (bytes, wert)
 }
 
+/// Fehlermeldung in der Form, die Programme verstehen
+pub fn fehler(anfrage: tiny_http::Request, code: u16, text: &str) {
+    // `type` ganz oben erwarten Programme, die mit Claude reden; die anderen lesen nur `error`
+    let fehler = json!({"type": "error", "error": {"message": text, "type": "llama_control", "code": code}});
+    antworten(anfrage, code, fehler.to_string());
+}
+
+/// Streamt die Antwort eines Dienstes auf diesem PC Stueck fuer Stueck an das Programm zurueck, das gefragt hat.
+/// `mit` waehlt nach dem Namen (klein geschrieben) die Kopfzeilen, die mitkommen.
+pub fn zurueckgeben(anfrage: tiny_http::Request, antwort: Response<Body>, mit: impl Fn(&str) -> bool) {
+    let code = antwort.status();
+    let mut kopf = format!("HTTP/1.1 {} {}\r\n", code.as_u16(), code.canonical_reason().unwrap_or(""));
+    let mut mit_vorrat = false;
+    let nur_kopf = *anfrage.method() == tiny_http::Method::Head;
+    for (name, wert) in antwort.headers() {
+        // Laenge und Verbindung gelten nur fuer die Strecke zum Dienst; ohne Inhalt ist die Laenge eine Auskunft
+        let strecke = ["transfer-encoding", "connection", "keep-alive"].contains(&name.as_str()) || (name == "content-length" && !nur_kopf);
+        if !strecke
+            && mit(name.as_str())
+            && let Ok(wert) = wert.to_str()
+        {
+            kopf += &format!("{name}: {wert}\r\n");
+            mit_vorrat |= name == "cache-control";
+        }
+    }
+    if !mit_vorrat {
+        kopf += "Cache-Control: no-cache\r\n";
+    }
+    let leer = nur_kopf || [204, 304].contains(&code.as_u16());
+    let (leser, mut aus) = (antwort.into_body().into_reader(), anfrage.into_writer());
+    // eigener Ausgang statt tiny_http-Antwort: tiny_http puffert Chunks bis 8 KB, das bremst das Streaming.
+    // Ein Fehler heisst, dass die Gegenstelle abgebrochen hat.
+    let _ = if leer {
+        write!(aus, "{kopf}Connection: close\r\n\r\n").and_then(|()| aus.flush())
+    } else {
+        durchreichen(leser, aus, &format!("{kopf}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"))
+    };
+}
+
+/// Schreibt alles Gelesene sofort weiter, in Stuecken nach „Transfer-Encoding: chunked“
+fn durchreichen(mut leser: impl Read, mut aus: impl Write, kopf: &str) -> std::io::Result<()> {
+    aus.write_all(kopf.as_bytes())?;
+    let mut puffer = vec![0u8; 16 * 1024];
+    while let Ok(n @ 1..) = leser.read(&mut puffer) {
+        write!(aus, "{n:x}\r\n")?;
+        aus.write_all(&puffer[..n])?;
+        aus.write_all(b"\r\n")?;
+        aus.flush()?;
+    }
+    aus.write_all(b"0\r\n\r\n")?;
+    aus.flush()
+}
+
 pub fn antworten(anfrage: tiny_http::Request, code: u16, json: String) {
     let art = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
     let _ = anfrage.respond(tiny_http::Response::from_string(json).with_status_code(code).with_header(art));
@@ -131,8 +199,14 @@ pub fn antworten(anfrage: tiny_http::Request, code: u16, json: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn antwort_in_stuecken() {
+        let mut aus = Vec::new();
+        durchreichen(&b"hallo"[..], &mut aus, "KOPF\r\n\r\n").unwrap();
+        assert_eq!(aus, b"KOPF\r\n\r\n5\r\nhallo\r\n0\r\n\r\n");
+    }
 
     #[test]
     fn namen_werden_zu_adressen() {
@@ -141,6 +215,17 @@ mod tests {
         assert_eq!(nachsehen("https://[::1]").unwrap()[0].to_string(), "[::1]:443", "ohne Port gilt der uebliche");
         assert!(nachsehen("http://localhost:81").unwrap().iter().all(|a| a.ip().is_loopback() && a.port() == 81));
         assert!(matches!(nachsehen("/nur/ein/pfad"), Err(Error::BadUri(_))));
+    }
+
+    #[test]
+    fn geschlossener_port_faellt_schnell_auf() {
+        let lauscher = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", lauscher.local_addr().unwrap());
+        assert!(lauscht(&url) && lauscht(&format!("{url}/queue")));
+        drop(lauscher);
+        let beginn = std::time::Instant::now();
+        assert!(!lauscht(&url) && !lauscht("kein url"));
+        assert!(beginn.elapsed() < Duration::from_millis(1500), "{:?}", beginn.elapsed());
     }
 
     #[test]

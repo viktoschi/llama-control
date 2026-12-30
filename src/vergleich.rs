@@ -1,5 +1,6 @@
-//! Profile eines Modells vergleichen: eines nach dem anderen laden, dieselbe Aufgabe loesen lassen und festhalten, wie
-//! schnell es war und wie viel Speicher es brauchte. Danach laeuft wieder, was vorher lief.
+//! Profile eines Modells vergleichen: eines nach dem anderen laden, denselben Text zusammenfassen lassen und festhalten,
+//! wie schnell es war und wie viel Speicher es brauchte. Auf Wunsch loest jedes auch Aufgaben mit Werkzeugen. Danach
+//! laeuft wieder, was vorher lief.
 //!
 //! Solange steht die Weiche still: Anfragen anderer Programme warten. Gibt jemand dem Kern selbst einen Befehl, hat der
 //! Vorrang, und der Vergleich hoert auf.
@@ -9,9 +10,9 @@ use crate::konfig::{self, Modell, Profil};
 use crate::speicher::gb;
 use crate::threads::{Abfrage, sperren};
 use crate::vorgang::{Ergebnis, Vorgang};
-use crate::{netz, weiche, zeit};
+use crate::{aufgaben, netz, platz, zeit};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,8 @@ pub struct Messwerte {
     /// MiB
     pub gpu: f64,
     pub ram: f64,
+    /// None, solange es keine geloest hat
+    pub aufgaben: Option<aufgaben::Stand>,
     pub datum: String,
     /// warum es keine Werte gibt
     pub fehler: Option<String>,
@@ -76,6 +79,8 @@ const TEXT: &str = include_str!("../README.de.md");
 const LESEN: usize = 6000;
 /// So viele Token soll jedes Profil schreiben
 const SCHREIBEN: usize = 256;
+/// So lange darf eine Aufgabe dauern
+const JE_AUFGABE: Duration = Duration::from_secs(4 * 60);
 
 impl Vergleich {
     pub fn neu(z: Geteilt, kern: Steuerung, datei: PathBuf) -> Vergleich {
@@ -93,14 +98,14 @@ impl Vergleich {
     }
 
     /// Misst diese Profile der Reihe nach
-    pub fn starten(&self, modell: &Modell, profile: Vec<Profil>) {
+    pub fn starten(&self, modell: &Modell, profile: Vec<Profil>, mit_aufgaben: bool) {
         if !self.vorgang.frei() {
             return;
         }
         self.halt.store(false, Ordering::Relaxed);
         sperren(&self.modell).clone_from(&modell.id);
         let (v, modell) = (self.clone(), modell.clone());
-        self.vorgang.starten("Wartet, bis laufende Antworten fertig sind …", move |_| v.messen(&modell, profile));
+        self.vorgang.starten("Wartet, bis laufende Antworten fertig sind …", move |_| v.messen(&modell, profile, mit_aufgaben));
     }
 
     pub fn abbrechen(&self) {
@@ -113,8 +118,8 @@ impl Vergleich {
 
     // ------------------------------------------------------------ Arbeit
 
-    fn messen(&self, modell: &Modell, profile: Vec<Profil>) -> Ergebnis {
-        let Some(_ruhe) = weiche::anhalten(|| self.halt.load(Ordering::Relaxed)) else { return Ok(String::new()) };
+    fn messen(&self, modell: &Modell, profile: Vec<Profil>, mit_aufgaben: bool) -> Ergebnis {
+        let Some(_ruhe) = platz::anhalten(|| self.halt.load(Ordering::Relaxed)) else { return Ok(String::new()) };
         // erst jetzt nachsehen: Bis eben kann die Weiche noch gewechselt haben
         let vorher = self.z.lesen();
         if vorher.laeuft && vorher.eigen.is_none() {
@@ -122,7 +127,11 @@ impl Vergleich {
         }
         let anzahl = profile.len();
         for (i, profil) in profile.into_iter().enumerate() {
-            let ergebnis = self.profil_messen(modell, &profil, &format!("Profil {} von {anzahl}: „{}“", i + 1, profil.name));
+            let name = format!("Profil {} von {anzahl}: „{}“", i + 1, profil.name);
+            // was dieses Profil schon geloest hat, zaehlt mit, solange es dasselbe ist
+            let bisher = self.ergebnisse(&modell.id).remove(&profil.name).filter(|m| m.gilt_fuer(&profil));
+            let bisher = bisher.and_then(|m| m.aufgaben);
+            let ergebnis = self.profil_messen(modell, &profil, &name, bisher, mit_aufgaben);
             let messwerte = match ergebnis {
                 Ok(m) => m,
                 Err(Ende::Profil(grund)) => Messwerte { profil, fehler: Some(grund), ..Messwerte::default() },
@@ -141,7 +150,14 @@ impl Vergleich {
         Ok(String::new())
     }
 
-    fn profil_messen(&self, modell: &Modell, profil: &Profil, name: &str) -> Result<Messwerte, Ende> {
+    fn profil_messen(
+        &self,
+        modell: &Modell,
+        profil: &Profil,
+        name: &str,
+        bisher: Option<aufgaben::Stand>,
+        mit_aufgaben: bool,
+    ) -> Result<Messwerte, Ende> {
         self.vorgang.schritt(format!("{name} wird geladen …"));
         self.z.log(format!("Vergleich, {name}"), Art::Info);
         let probe = Befehl::Probe { modell: modell.id.clone(), profil: profil.clone() };
@@ -162,7 +178,26 @@ impl Vergleich {
         // Der Kern sieht alle zwei Sekunden nach, wie viel Speicher belegt ist
         self.warten(Duration::from_millis(2500), befehle)?;
         let z = self.z.lesen();
-        Ok(Messwerte { gpu: z.modell_gpu, ram: z.modell_ram, ..ganz })
+        let aufgaben = if mit_aufgaben { Some(self.aufgaben_loesen(profil, name, bisher.unwrap_or_default(), befehle)?) } else { bisher };
+        Ok(Messwerte { gpu: z.modell_gpu, ram: z.modell_ram, aufgaben, ..ganz })
+    }
+
+    /// Alle Aufgaben einmal, dazugezaehlt zu dem, was schon da ist
+    fn aufgaben_loesen(&self, profil: &Profil, name: &str, mut stand: aufgaben::Stand, befehle: u64) -> Result<aufgaben::Stand, Ende> {
+        let keim = stand.keim();
+        for (i, aufgabe) in aufgaben::ALLE.iter().enumerate() {
+            self.vorgang.schritt(format!("{name} löst Aufgabe {} von {}: {} …", i + 1, aufgaben::ALLE.len(), aufgabe.name));
+            let beginn = Instant::now();
+            let ergebnis = aufgabe.loesen(keim, |anfrage| {
+                let rest = JE_AUFGABE.saturating_sub(beginn.elapsed()).max(Duration::from_millis(100));
+                match self.fragen(profil, anfrage, rest, befehle)? {
+                    Err(_) if beginn.elapsed() >= JE_AUFGABE => Ok(json!({"error": {"message": "dauerte zu lange"}})),
+                    antwort => antwort.map_err(|e| Ende::Profil(format!("Keine Antwort: {e}"))),
+                }
+            })?;
+            stand.eintragen(aufgabe, ergebnis, beginn.elapsed().as_secs_f64());
+        }
+        Ok(stand)
     }
 
     /// Ein Stueck Text zusammenfassen lassen und die Zeit stoppen, die llama-server selbst misst
@@ -173,22 +208,27 @@ impl Vergleich {
             // jedes Profil schreibt gleich viel, und nichts kommt aus dem Zwischenspeicher
             "max_tokens": token, "ignore_eos": true, "seed": 1, "cache_prompt": false,
         });
-        let url = format!("http://127.0.0.1:{}/v1/chat/completions", profil.port);
-        let fragen = move || netz::json(netz::agent_lokal(Duration::from_secs(600)).post(&url).send_json(&anfrage));
-        let mut antwort = Abfrage::starten(fragen);
-        while antwort.laeuft() {
-            self.warten(Duration::from_millis(100), befehle)?;
-            antwort.abholen();
-        }
-        let Abfrage::Fertig(antwort) = antwort else { return Err(Ende::Abgebrochen) };
-        // Bricht die Verbindung ab, weil jemand das Modell gestoppt hat, zaehlt das nicht als Fehler des Profils
-        self.weiter(befehle)?;
+        let antwort = self.fragen(profil, anfrage, Duration::from_secs(600), befehle)?;
         let antwort = antwort.map_err(|e| Ende::Profil(format!("Keine Antwort: {e}")))?;
         let tempo = |feld: &str| antwort["timings"][feld].as_f64();
         match (tempo("prompt_per_second"), tempo("predicted_per_second")) {
             (Some(lesen), Some(schreiben)) => Ok(Messwerte { profil: profil.clone(), lesen, schreiben, ..Messwerte::default() }),
             _ => Err(Ende::Profil(antwort["error"]["message"].as_str().unwrap_or("Die Antwort enthält keine Zeiten.").into())),
         }
+    }
+
+    /// Eine Anfrage an das geladene Modell; das innere Ergebnis ist die Antwort oder warum keine kam
+    fn fragen(&self, profil: &Profil, anfrage: Value, grenze: Duration, befehle: u64) -> Result<Result<Value, String>, Ende> {
+        let url = format!("http://127.0.0.1:{}/v1/chat/completions", profil.port);
+        let mut antwort = Abfrage::starten(move || netz::json(netz::agent_lokal(grenze).post(&url).send_json(&anfrage)));
+        while antwort.laeuft() {
+            self.warten(Duration::from_millis(100), befehle)?;
+            antwort.abholen();
+        }
+        // Bricht die Verbindung ab, weil jemand das Modell gestoppt hat, zaehlt das nicht als Fehler des Profils
+        self.weiter(befehle)?;
+        let Abfrage::Fertig(antwort) = antwort else { return Err(Ende::Abgebrochen) };
+        Ok(antwort)
     }
 
     fn bereit_abwarten(&self, befehle: u64) -> Result<(), Ende> {
@@ -227,7 +267,8 @@ impl Vergleich {
         // bei einem Fehler steht der Grund schon im Protokoll oder gleich in der Tabelle
         if m.fehler.is_none() {
             let (gpu, ram) = (gb(m.gpu), gb(m.ram));
-            let was = format!("liest {:.0} und schreibt {:.1} Token/s, GPU {gpu} GB, RAM {ram} GB", m.lesen, m.schreiben);
+            let geloest = m.aufgaben.as_ref().map_or(String::new(), |a| format!(", {} von {} Aufgaben gelöst", a.geschafft(), a.versucht));
+            let was = format!("liest {:.0} und schreibt {:.1} Token/s, GPU {gpu} GB, RAM {ram} GB{geloest}", m.lesen, m.schreiben);
             self.z.log(format!("{}, Profil „{}“ {was}", modell.anzeige(), m.profil.name), Art::Ok);
         }
         let mut alle = sperren(&self.ergebnisse);
@@ -265,7 +306,10 @@ mod tests {
                     let a = netz::rumpf(&mut anfrage).1;
                     let laenge = a["messages"][0]["content"].as_str().unwrap().chars().count();
                     let zeiten = json!({"prompt_per_second": laenge, "predicted_per_second": felder::zahl(&a, "max_tokens")});
-                    netz::antworten(anfrage, 200, json!({"timings": zeiten}).to_string());
+                    // auf jede Aufgabe dieselbe Antwort, sie passt nur zu einer
+                    let nachricht = json!({"role": "assistant", "content": "Es waren 26 Sendungen, am häufigsten Adler."});
+                    let wahl = json!([{"finish_reason": "stop", "message": nachricht}]);
+                    netz::antworten(anfrage, 200, json!({"timings": zeiten, "choices": wahl}).to_string());
                 }
             });
             let ordner = std::env::temp_dir().join(format!("llama_control_vergleich_{name}_{}", std::process::id()));
@@ -297,10 +341,16 @@ mod tests {
         }
 
         fn starten(&self, namen: &[&str]) {
+            self.starten_mit(namen, false);
+        }
+
+        fn starten_mit(&self, namen: &[&str], aufgaben: bool) {
             let profil = |n: &&str| Profil { name: (*n).into(), port: self.port, kontext: 8192, ..Profil::default() };
             let modell = Modell { id: "modell".into(), ..Default::default() };
-            self.vergleich.starten(&modell, namen.iter().map(profil).collect());
-            while self.vergleich.vorgang.stand().ergebnis.is_none() && sperren(&self.befehle).is_empty() {
+            // ein zweiter Lauf hat noch das Ergebnis des ersten
+            let erster = self.vergleich.vorgang.stand().ergebnis.is_none();
+            self.vergleich.starten(&modell, namen.iter().map(profil).collect(), aufgaben);
+            while sperren(&self.befehle).is_empty() && !(erster && self.vergleich.vorgang.stand().ergebnis.is_some()) {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -338,6 +388,23 @@ mod tests {
         assert_eq!((alle["zu gross!"].fehler.as_deref(), alle["zu gross!"].lesen), (Some("passt nicht"), 0.0));
         assert!(alle["B"].fehler.is_none() && neu.ergebnisse("anderes").is_empty());
         assert_eq!(u.vergleich.modell(), "modell");
+    }
+
+    #[test]
+    fn aufgaben_zaehlen_ueber_mehrere_durchgaenge() {
+        let u = Umgebung::neu("aufgaben", None);
+        for durchgang in 1..=2 {
+            u.starten_mit(&["A"], true);
+            assert_eq!(u.ende().0, Ok(String::new()));
+            sperren(&u.befehle).clear();
+            let stand = u.vergleich.ergebnisse("modell")["A"].aufgaben.clone().unwrap();
+            assert_eq!((stand.geschafft(), stand.versucht), (durchgang, 12 * durchgang));
+            assert!(!stand.misslungen.contains_key("Verspätungen zählen") && stand.misslungen["Verabredung"].0 == durchgang);
+        }
+        // nur das Tempo neu messen: Die Aufgaben bleiben
+        u.starten(&["A"]);
+        assert_eq!(u.ende().0, Ok(String::new()));
+        assert_eq!(u.vergleich.ergebnisse("modell")["A"].aufgaben.as_ref().unwrap().versucht, 24);
     }
 
     #[test]

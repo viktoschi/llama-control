@@ -6,10 +6,10 @@ use crate::huggingface::{self, Fassung, Projekt, Treffer};
 use crate::konfig::{self, Modell};
 use crate::modelldownload::Auftrag;
 use crate::plan::{self, Eignung};
-use crate::speicher::{Speicher, gb};
+use crate::speicher::{Speicher, gb, gb_kurz};
 use crate::threads::Abfrage;
 use crate::{startmodelle, zeit};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use std::path::Path;
 
 #[derive(Default)]
@@ -255,27 +255,10 @@ fn kleine_modelle(ui: &mut egui::Ui, u: &Umfeld) -> Option<Klick> {
     klick
 }
 
-/// Ein Suchergebnis: links Name und Anbieter, rechts die Groesse; ganz anklickbar
+/// Ein Suchergebnis: links Name und Anbieter, rechts die Groesse
 fn trefferzeile(ui: &mut egui::Ui, t: &Treffer, s: &Speicher) -> egui::Response {
-    let id = ui.make_persistent_id(("treffer", &t.id));
-    let beruehrt = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
-    let flaeche = if beruehrt { farben(ui).karte } else { Color32::TRANSPARENT };
-    let rahmen = egui::Frame::new().fill(flaeche).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.style_mut().interaction.selectable_labels = false;
-        textzeile(ui, |ui| {
-            rechts(ui, |ui| {
-                hinweis(ui, groesse(t, s));
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(t.name()).truncate());
-                });
-            });
-        });
-        hinweis(ui, format!("{} · {} Downloads · {}", t.anbieter(), kurzzahl(t.downloads), zeit::deutsch(&t.stand)));
-    });
-    let r = ui.interact(rahmen.response.rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t.name()));
-    r
+    let darunter = format!("{} · {} Downloads · {}", t.anbieter(), kurzzahl(t.downloads), zeit::deutsch(&t.stand));
+    listenzeile(ui, ("treffer", &t.id), t.name(), &darunter, |ui| _ = hinweis(ui, groesse(t, s)))
 }
 
 fn groesse(t: &Treffer, s: &Speicher) -> String {
@@ -285,7 +268,7 @@ fn groesse(t: &Treffer, s: &Speicher) -> String {
     let Some(mib) = t.mib else { return String::new() };
     // Selbst stark verkleinert hat es noch mehr als die Haelfte davon
     let passt = mib * 0.6 < s.gpu_frei + s.ram_frei;
-    let gb = if mib < 10_240.0 { gb(mib) } else { format!("{:.0}", mib / 1024.0) };
+    let gb = gb_kurz(mib);
     if passt { format!("etwa {gb} GB") } else { format!("etwa {gb} GB, zu groß für diesen PC") }
 }
 

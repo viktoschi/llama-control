@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -107,12 +109,25 @@ pub fn name_klein(pfad: &Path) -> String {
 
 /// Freier Platz auf dem Laufwerk dieses Ordners in GB
 pub fn platz_gb(ordner: &Path) -> Option<u64> {
+    laufwerk(ordner).map(|(_, frei)| frei / (1 << 30))
+}
+
+/// Groesse und freier Platz des Laufwerks, auf dem dieser Pfad liegt (Bytes)
+pub fn laufwerk(pfad: &Path) -> Option<(u64, u64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     // der Ordner selbst muss noch nicht da sein
-    let da = ordner.ancestors().find(|p| p.is_dir())?;
-    let mut frei = 0u64;
-    let ok = unsafe { GetDiskFreeSpaceExW(breit(&da.to_string_lossy()).as_ptr(), &mut frei, std::ptr::null_mut(), std::ptr::null_mut()) };
-    (ok != 0).then_some(frei / (1 << 30))
+    let da = pfad.ancestors().find(|p| p.is_dir())?;
+    let (mut frei, mut gesamt) = (0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(breit(&da.to_string_lossy()).as_ptr(), &mut frei, &mut gesamt, std::ptr::null_mut()) };
+    (ok != 0).then_some((gesamt, frei))
+}
+
+// ---------------------------------------------------------------- Ton
+
+/// Spielt eine WAV-Datei aus dem Speicher ab und kehrt zurueck, wenn sie zu Ende ist
+pub fn abspielen(wav: &[u8]) -> Result<(), String> {
+    let gespielt = unsafe { PlaySoundW(wav.as_ptr().cast(), std::ptr::null_mut(), SND_MEMORY | SND_NODEFAULT | SND_SYNC) };
+    if gespielt == 0 { Err("Der Ton ließ sich nicht abspielen.".into()) } else { Ok(()) }
 }
 
 // ---------------------------------------------------------------- Grafiktreiber und Zufall
@@ -166,12 +181,37 @@ pub fn autostart_umschalten() -> Result<(), String> {
     if lnk.exists() { Ok(()) } else { Err("Verknüpfung konnte nicht angelegt werden.".into()) }
 }
 
-// ---------------------------------------------------------------- Windows-Benutzervariablen
+// ---------------------------------------------------------------- Registry
+
+/// Text aus der Registry; bei einer Liste (REG_MULTI_SZ) trennt \0 die Eintraege
+fn registry_text(wurzel: HKEY, schluessel: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let arten = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_MULTI_SZ | RRF_NOEXPAND;
+    let mut puffer = vec![0u16; 4096];
+    let mut groesse = (puffer.len() * 2) as u32;
+    let (schluessel, name, ziel) = (breit(schluessel), breit(name), puffer.as_mut_ptr().cast());
+    let ok = unsafe { RegGetValueW(wurzel, schluessel.as_ptr(), name.as_ptr(), arten, std::ptr::null_mut(), ziel, &mut groesse) };
+    let text = String::from_utf16_lossy(&puffer[..(groesse as usize / 2).min(puffer.len())]);
+    (ok == 0).then(|| text.trim_end_matches('\0').to_string())
+}
+
+/// Die Auslagerungsdateien, wie sie in Windows eingestellt sind: „c:\pagefile.sys 0 0“ mit Anfangs- und Hoechstgroesse in MB
+pub fn auslagerungsdateien() -> Vec<String> {
+    let schluessel = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+    let text = registry_text(HKEY_LOCAL_MACHINE, schluessel, "PagingFiles").unwrap_or_default();
+    text.split('\0').filter(|z| !z.trim().is_empty()).map(str::to_string).collect()
+}
+
+/// Sprache, in der Windows eingestellt ist, etwa „de“
+pub fn sprache() -> String {
+    let gebiet = registry_text(HKEY_CURRENT_USER, r"Control Panel\International", "LocaleName").unwrap_or_default();
+    gebiet.split('-').next().filter(|s| !s.is_empty()).unwrap_or("en").to_lowercase()
+}
 
 /// Namen aller Windows-Benutzervariablen, die nach einem API-Schluessel aussehen
 pub fn schluessel_variablen() -> Vec<String> {
     use std::ptr::null_mut;
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW};
+    use windows_sys::Win32::System::Registry::{KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW};
     let mut namen = Vec::new();
     let mut h = null_mut();
     unsafe {
@@ -198,24 +238,6 @@ pub fn schluessel_variablen() -> Vec<String> {
 /// Aktueller Wert einer Windows-Benutzervariable (HKCU\Environment), unabhaengig vom Startzeitpunkt
 /// (leere Werte zaehlen als nicht gesetzt)
 pub fn benutzer_variable(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
-    let mut puffer = vec![0u16; 4096];
-    let mut groesse = (puffer.len() * 2) as u32;
-    let ok = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            breit("Environment").as_ptr(),
-            breit(name).as_ptr(),
-            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
-            std::ptr::null_mut(),
-            puffer.as_mut_ptr() as *mut _,
-            &mut groesse,
-        )
-    };
-    if ok != 0 {
-        return None;
-    }
-    let n = (groesse as usize / 2).saturating_sub(1).min(puffer.len());
-    let wert = String::from_utf16_lossy(&puffer[..n]).trim().to_string();
+    let wert = registry_text(HKEY_CURRENT_USER, "Environment", name)?.trim().to_string();
     (!wert.is_empty()).then_some(wert)
 }

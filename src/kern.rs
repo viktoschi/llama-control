@@ -6,13 +6,14 @@
 
 use crate::analyse::Analyse;
 use crate::fenster::Fenster;
+use crate::grafikkarte::Grafikkarte;
 use crate::konfig::{self, Modell, Profil};
 use crate::plan::{self, Ampel, Messung, Vorhersage};
 pub use crate::protokoll::Art;
 use crate::protokoll::{self, Zeile};
 use crate::speicher::{self, Speicher, gb};
 use crate::vorgang::Ergebnis;
-use crate::{felder, llamacpp, netz, prozess, startbefehl, system, threads, weiche};
+use crate::{felder, llamacpp, netz, platz, prozess, startbefehl, system, threads};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -40,7 +41,11 @@ pub struct Zustand {
     /// beim Laden: Prozent und vergangene Sekunden
     pub fortschritt: u8,
     pub sekunden: u64,
+    /// so lange dauert das Laden dieses Modells ueblicherweise; 0 = unbekannt
+    pub laden_s: f64,
     pub speicher: Speicher,
+    /// None ohne NVIDIA-Karte
+    pub karte: Option<Grafikkarte>,
     /// davon belegt das Modell (MiB)
     pub modell_ram: f64,
     pub modell_gpu: f64,
@@ -185,6 +190,26 @@ impl Steuerung {
 
 // ---------------------------------------------------------------- Kern
 
+/// Ein Start: Modell-id, Profil und wie dieses Profil dabei gespeichert war
+#[derive(Clone)]
+struct Lauf {
+    modell: String,
+    profil: Profil,
+    gespeichert: Option<Profil>,
+}
+
+impl Lauf {
+    fn neu(modell: &Modell, profil: Profil) -> Lauf {
+        Lauf { modell: modell.id.clone(), gespeichert: konfig::profil_gespeichert(&modell.id, &profil.name), profil }
+    }
+
+    /// Profil fuer einen Neustart: Hat jemand das gespeicherte seit dem Start geaendert, gilt das. Sonst bleibt das laufende,
+    /// darin koennen Werte aus dem Fenster stehen, die nicht gespeichert sind.
+    fn profil_jetzt(&self, gespeichert: Option<Profil>) -> Profil {
+        gespeichert.filter(|p| self.gespeichert.as_ref() != Some(p)).unwrap_or_else(|| self.profil.clone())
+    }
+}
+
 struct Kern {
     z: Geteilt,
     rx: Receiver<Auftrag>,
@@ -192,12 +217,14 @@ struct Kern {
     /// selbst gestarteter llama-server; ein fremder wird nur am Port erkannt
     kind: Option<Child>,
     gestartet: Option<Instant>,
-    /// Modell-id und Profil, mit denen er laeuft
-    aktiv: Option<(String, Profil)>,
-    zuletzt: Option<(String, Profil)>,
+    /// womit er laeuft
+    aktiv: Option<Lauf>,
+    zuletzt: Option<Lauf>,
     vorhersage: Vorhersage,
     /// Bildteil auf der GPU, wie geplant (MiB)
     bild_mib: f64,
+    /// was beim Start von der SSD kommt (MiB)
+    laden_mib: f64,
     /// Speicherwerte dieses Starts sind schon gemerkt
     gemessen: bool,
     /// letzte Anfrage und der Tokenzaehler dabei
@@ -232,6 +259,7 @@ pub fn starten(fenster: Fenster) -> (Geteilt, Steuerung) {
         zuletzt: None,
         vorhersage: Vorhersage::Aus,
         bild_mib: 0.0,
+        laden_mib: 0.0,
         gemessen: true,
         benutzt: Instant::now(),
         zaehler: 0.0,
@@ -282,7 +310,7 @@ impl Kern {
     }
 
     fn port(&self) -> u16 {
-        self.aktiv.as_ref().or(self.zuletzt.as_ref()).map_or(8080, |(_, p)| p.port)
+        self.aktiv.as_ref().or(self.zuletzt.as_ref()).map_or(8080, |l| l.profil.port)
     }
 
     fn kind_laeuft(&mut self) -> bool {
@@ -314,6 +342,7 @@ impl Kern {
             let name = system::prozess_name(pid).unwrap_or_else(|| "?".into());
             return Err(format!("Port {} ist schon besetzt (PID {pid}, {name}).", profil.port));
         }
+        self.nichts_im_weg(&modell, &profil)?;
         let ordner = konfig::llama_ordner();
         let server = llamacpp::server_finden().ok_or_else(|| format!("llama-server.exe nicht gefunden unter {}.", ordner.display()))?;
         // jedes Mal frisch lesen (unter 0,1 s), damit geaenderte Dateien sofort gelten
@@ -331,12 +360,14 @@ impl Kern {
             analyse.dflash = None;
         }
         if profil.modus != "cpu" {
-            weiche::comfy_raeumen(&self.z);
+            platz::raeumen(&self.z);
         }
         let speicher = Speicher::jetzt();
-        // erst jetzt ist weg, was ComfyUI belegt hat; sonst fehlt es spaeter in der Messung des Modells
+        // erst jetzt ist weg, was ComfyUI und audio.cpp belegt haben; sonst fehlt es spaeter in der Messung des Modells
         self.gpu_basis = speicher.gpu_belegt;
-        let plan = plan::planen(&modell, &analyse, &profil, plan::messungen_laden().get(modell_id), &speicher);
+        let messungen = plan::messungen_laden();
+        let messung = messungen.get(modell_id);
+        let plan = plan::planen(&modell, &analyse, &profil, messung, &speicher);
         if probe && plan.ampel() == Ampel::Rot {
             return Err("Passt nicht in den freien Speicher.".into());
         }
@@ -344,6 +375,9 @@ impl Kern {
         let text = startbefehl::als_text(&server, &argumente);
         self.log(format!("Starte {} ({}, Profil {})", modell.anzeige(), plan.modus, profil.name), Art::Ok);
         self.log(startbefehl::ohne_schluessel(&text), Art::Info);
+        if let Some(hinweis) = plan.zusage_hinweis() {
+            self.log(hinweis, Art::Warn);
+        }
 
         let log = log_pfad();
         let _ = std::fs::create_dir_all(log.parent().unwrap_or(Path::new(".")));
@@ -360,12 +394,14 @@ impl Kern {
         self.z.aendern(|z| {
             z.befehl = text;
             z.port = profil.port;
+            z.laden_s = messung.map_or(0.0, |m| m.laden_s);
         });
+        self.laden_mib = analyse.gewichte_mib() + analyse.dflash.as_ref().map_or(0.0, |z| z.mib);
         self.kind = Some(kind);
         self.gestartet = Some(Instant::now());
         self.gemessen = false;
         (self.vorhersage, self.bild_mib) = (plan.vorhersage, plan.bild_gpu_mib());
-        self.aktiv = Some((modell.id.clone(), profil.clone()));
+        self.aktiv = Some(Lauf::neu(&modell, profil.clone()));
         if !probe {
             konfig::einstellungen_aendern(|e| {
                 e.profil_je_modell.insert(modell.id.clone(), profil.name);
@@ -426,12 +462,21 @@ impl Kern {
     }
 
     fn neustart(&mut self) -> Ergebnis {
-        let ziel = self.aktiv.clone().or_else(|| self.zuletzt.clone());
-        let (modell, profil) = ziel.ok_or("Kein Modell zum Neustarten bekannt.")?;
-        self.wechsel(&modell, Some(profil), false)
+        let lauf = self.aktiv.clone().or_else(|| self.zuletzt.clone()).ok_or("Kein Modell zum Neustarten bekannt.")?;
+        let profil = lauf.profil_jetzt(konfig::profil_gespeichert(&lauf.modell, &lauf.profil.name));
+        self.wechsel(&lauf.modell, Some(profil), false)
+    }
+
+    /// Solange ComfyUI oder audio.cpp rechnet, laege ein Modell zum Teil im Arbeitsspeicher oder passte gar nicht
+    fn nichts_im_weg(&self, modell: &Modell, profil: &Profil) -> Result<(), String> {
+        let Some(wer) = platz::im_weg(modell, profil, &self.z.lesen()) else { return Ok(()) };
+        Err(format!("{wer} rechnet gerade und belegt die Grafikkarte. Starte {}, sobald es fertig ist.", modell.anzeige()))
     }
 
     fn wechsel(&mut self, modell: &str, profil: Option<Profil>, probe: bool) -> Ergebnis {
+        // vorher fragen: Sonst waere das laufende Modell beendet und das neue liefe nicht
+        let neu = konfig::modell_finden(modell)?;
+        self.nichts_im_weg(&neu, &profil.clone().unwrap_or_else(|| konfig::profil_zuletzt(&neu)))?;
         let port = self.port();
         self.stopp()?;
         for _ in 0..24 {
@@ -454,6 +499,7 @@ impl Kern {
         let (modell_datei, bereit, schlaeft) = if pid.is_some() { self.server_fragen(port) } else { Default::default() };
         let (modell_id, modell_name) = self.modell_erkennen(modell_datei, laeuft);
         let speicher = Speicher::jetzt();
+        let karte = Grafikkarte::jetzt();
         let modell_gpu = self.gpu_anteil(laeuft, speicher.gpu_belegt);
         let (tok_prompt, tok_ausgabe) = self.tempo(port, bereit);
         if bereit && !self.gemessen {
@@ -472,7 +518,7 @@ impl Kern {
         let modell_ram = pid.map_or(0.0, speicher::ram_von_prozess);
         let pid = pid.or_else(|| self.kind.as_ref().map(Child::id));
         let selbst = self.kind_laeuft();
-        let eigen = self.aktiv.clone().filter(|_| selbst);
+        let eigen = self.aktiv.as_ref().filter(|_| selbst).map(|l| (l.modell.clone(), l.profil.clone()));
         self.z.aendern(|z| {
             if (z.laeuft, z.bereit, z.schlaeft, &z.modell_id, z.fortschritt) != (laeuft, bereit, schlaeft, &modell_id, fortschritt) {
                 z.stand += 1;
@@ -488,6 +534,7 @@ impl Kern {
             z.fortschritt = fortschritt;
             z.sekunden = sekunden;
             z.speicher = speicher;
+            z.karte = karte;
             z.modell_ram = modell_ram;
             z.modell_gpu = modell_gpu;
             z.tok_prompt = tok_prompt;
@@ -536,7 +583,7 @@ impl Kern {
         let finden = |passt: &dyn Fn(&Modell) -> bool| modelle.iter().find(|m| passt(m));
         let nach_datei = datei.as_ref().and_then(|d| finden(&|m| gleicher_pfad(&m.datei, d)));
         let gestartet = self.aktiv.as_ref().filter(|_| laeuft);
-        let modell = nach_datei.or_else(|| gestartet.and_then(|(id, _)| finden(&|m| m.id == *id)));
+        let modell = nach_datei.or_else(|| gestartet.and_then(|l| finden(&|m| m.id == l.modell)));
         let dateiname = || Some(Path::new(datei.as_ref()?).file_name()?.to_string_lossy().into_owned());
         (modell.map(|m| m.id.clone()), modell.map(|m| m.anzeige().to_string()).or_else(dateiname))
     }
@@ -578,16 +625,18 @@ impl Kern {
 
     /// Nach dem ersten „bereit“ die Puffergroessen aus dem Startprotokoll fuer den naechsten Speicherplan merken
     fn messung_merken(&self, modell_gpu: f64) {
-        let Some((id, profil)) = &self.aktiv else { return };
+        let Some(Lauf { modell: id, profil, .. }) = &self.aktiv else { return };
+        let ueblich = self.z.lesen().laden_s;
+        let ladezeit = Ladezeit { sekunden: self.gestartet.map_or(0.0, |g| g.elapsed().as_secs_f64()), ueblich, mib: self.laden_mib };
         let protokoll = std::fs::read_to_string(log_pfad()).unwrap_or_default();
         if let Some(p) = plan::protokoll_auswerten(&protokoll) {
             let messung = Messung::neu(profil, p, modell_gpu, self.vorhersage, self.bild_mib);
             let (gewichte, kv, puffer, gesamt) = (gb(p.modell), gb(p.kv + p.rs), gb(p.rechen), gb(messung.gpu_gesamt_mib));
-            plan::messung_speichern(id, messung);
+            plan::messung_speichern(id, Messung { laden_s: ladezeit.neue_ueblich(), ..messung });
             self.log(format!("Gemessen: Gewichte {gewichte} GB, KV {kv} GB, Puffer {puffer} GB, GPU gesamt ≈ {gesamt} GB"), Art::Info);
         }
-        let s = self.gestartet.map_or(0, |g| g.elapsed().as_secs());
-        self.log(format!("Bereit nach {s} s."), Art::Ok);
+        let (text, art) = ladezeit.meldung();
+        self.log(text, art);
     }
 
     /// Geschaetzter Ladefortschritt in Prozent: aus den Meldungen im Startprotokoll und der Zeit
@@ -605,9 +654,14 @@ impl Kern {
         ];
         let text = std::fs::read_to_string(log_pfad()).unwrap_or_default();
         let stufe = STUFEN.iter().filter(|(marke, _)| text.contains(marke)).map(|s| s.1).max().unwrap_or(3);
+        let sekunden = self.gestartet.map_or(0.0, |g| g.elapsed().as_secs_f64());
+        let ueblich = self.z.lesen().laden_s;
+        if ueblich > 0.0 {
+            // es dauert etwa so lange wie sonst; nur das Ende sagt das Protokoll genauer
+            return ((sekunden / ueblich * 100.0).min(91.0) as u8).max(if stufe > 91 { stufe } else { 3 });
+        }
         // bis 85 % laeuft die Anzeige mit der Zeit weiter
-        let zeit = self.gestartet.map_or(0, |g| (5 + g.elapsed().as_secs()).min(85) as u8);
-        stufe.max(zeit)
+        stufe.max((5.0 + sekunden).min(85.0) as u8)
     }
 
     // ------------------------------------------------------------ Entladen bei Ruhe
@@ -625,7 +679,7 @@ impl Kern {
     /// Unbenutztes Modell entladen; false, wenn gerade doch eine Anfrage kommt
     fn entladen(&mut self, name: &Option<String>) -> bool {
         // haelt die Weiche an, damit keine Anfrage zwischen Pruefung und Ende rutscht
-        let Some(_ruhe) = weiche::ruhe() else { return false };
+        let Some(_ruhe) = platz::ruhe() else { return false };
         let minuten = konfig::einstellungen_laden().entladen_nach_min;
         self.log(format!("{} wird nach {minuten} Minuten ohne Anfrage entladen", name.as_deref().unwrap_or("Das Modell")), Art::Info);
         if let Err(e) = self.stopp() {
@@ -642,6 +696,34 @@ impl Kern {
             z.stand += 1;
         });
         true
+    }
+}
+
+/// Wie lange das Laden gedauert hat, verglichen mit sonst
+struct Ladezeit {
+    sekunden: f64,
+    /// 0 = unbekannt
+    ueblich: f64,
+    /// so viel kam dabei von der SSD
+    mib: f64,
+}
+
+impl Ladezeit {
+    /// Der neue Wert fuer das naechste Mal; ein einzelner Ausreisser zaehlt nur halb
+    fn neue_ueblich(&self) -> f64 {
+        if self.ueblich > 0.0 { (self.ueblich + self.sekunden) / 2.0 } else { self.sekunden }
+    }
+
+    fn meldung(&self) -> (String, Art) {
+        let je_sekunde = gb(self.mib / self.sekunden.max(0.1));
+        let text = format!("Bereit nach {:.0} s ({je_sekunde} GB je Sekunde)", self.sekunden);
+        if self.ueblich > 0.0 && self.sekunden > 20.0 && self.sekunden > 2.0 * self.ueblich {
+            return (
+                format!("{text}, sonst dauert es etwa {:.0} s. Das Laufwerk ist gerade langsam oder beschäftigt.", self.ueblich),
+                Art::Warn,
+            );
+        }
+        (text, Art::Ok)
     }
 }
 
@@ -664,6 +746,33 @@ mod tests {
     }
 
     #[test]
+    fn neustart_nimmt_das_geaenderte_profil() {
+        let profil = |kontext| Profil { kontext, ..Default::default() };
+        let lauf =
+            |laeuft, gespeichert: Option<u32>| Lauf { modell: "m".into(), profil: profil(laeuft), gespeichert: gespeichert.map(profil) };
+        // nichts geaendert: das laufende, auch wenn darin ungespeicherte Werte stehen
+        assert_eq!(lauf(32, Some(32)).profil_jetzt(Some(profil(32))).kontext, 32);
+        assert_eq!(lauf(64, Some(32)).profil_jetzt(Some(profil(32))).kontext, 64);
+        // seit dem Start gespeichert, auch zum ersten Mal: das neue
+        assert_eq!(lauf(64, Some(32)).profil_jetzt(Some(profil(16))).kontext, 16);
+        assert_eq!(lauf(64, None).profil_jetzt(Some(profil(16))).kontext, 16);
+        // geloescht oder nie gespeichert: weiter mit dem laufenden
+        assert_eq!(lauf(64, Some(32)).profil_jetzt(None).kontext, 64);
+        assert_eq!(lauf(64, None).profil_jetzt(None).kontext, 64);
+    }
+
+    #[test]
+    fn ladezeit_im_vergleich() {
+        let zeit = |sekunden, ueblich| Ladezeit { sekunden, ueblich, mib: 19_456.0 };
+        assert_eq!(zeit(16.0, 0.0).meldung(), ("Bereit nach 16 s (1,2 GB je Sekunde)".into(), Art::Ok));
+        assert_eq!((zeit(16.0, 0.0).neue_ueblich(), zeit(30.0, 14.0).neue_ueblich()), (16.0, 22.0));
+        assert_eq!(zeit(27.0, 14.0).meldung().1, Art::Ok, "etwas laenger ist noch kein Problem");
+        let (text, art) = zeit(120.0, 14.0).meldung();
+        assert!(art == Art::Warn && text.contains("sonst dauert es etwa 14 s"), "{text}");
+        assert_eq!(zeit(6.0, 2.0).meldung().1, Art::Ok, "bei kleinen Modellen lohnt keine Warnung");
+    }
+
+    #[test]
     fn ende_beendet_den_eigenen_server() {
         let (fenster, _wuensche) = Fenster::neu();
         let (tx, rx) = channel();
@@ -680,6 +789,7 @@ mod tests {
             zuletzt: None,
             vorhersage: Vorhersage::Aus,
             bild_mib: 0.0,
+            laden_mib: 0.0,
             gemessen: true,
             benutzt: Instant::now(),
             zaehler: 0.0,
@@ -712,6 +822,7 @@ mod tests {
             zuletzt: None,
             vorhersage: Vorhersage::Aus,
             bild_mib: 0.0,
+            laden_mib: 0.0,
             gemessen: true,
             benutzt: Instant::now(),
             zaehler: 0.0,

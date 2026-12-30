@@ -55,7 +55,8 @@ pub fn stoppen() {
 
 /// Antwortet ComfyUI unter dieser Adresse (egal, wer es gestartet hat)?
 pub fn erreichbar(url: &str) -> bool {
-    netz::agent_lokal(Duration::from_secs(3)).get(&format!("{url}/system_stats")).call().is_ok_and(|r| r.status().is_success())
+    netz::lauscht(url)
+        && netz::agent_lokal(Duration::from_secs(3)).get(&format!("{url}/api/system_stats")).call().is_ok_and(|r| r.status().is_success())
 }
 
 /// Was ComfyUI ueber seine Auftraege sagt
@@ -72,12 +73,12 @@ pub struct Auftraege {
 /// None, wenn ComfyUI laeuft, aber gerade keine Auskunft gibt; laeuft es nicht, gibt es keine Auftraege
 pub fn auftraege() -> Option<Auftraege> {
     let b = einstellungen_laden();
-    let fragen = |pfad: &str| netz::json(netz::agent_lokal(Duration::from_secs(3)).get(&format!("{}{pfad}", b.comfy_url)).call());
-    match (fragen("/queue"), fragen("/history?max_items=1")) {
-        (Ok(schlange), Ok(verlauf)) => Some(auftraege_lesen(&schlange, &verlauf, &b.bildmodelle)),
-        _ if erreichbar(&b.comfy_url) => None,
-        _ => Some(Auftraege::default()),
+    if !netz::lauscht(&b.comfy_url) {
+        return Some(Auftraege::default());
     }
+    let fragen = |pfad: &str| netz::json(netz::agent_lokal(Duration::from_secs(3)).get(&format!("{}/api{pfad}", b.comfy_url)).call());
+    let (schlange, verlauf) = (fragen("/queue").ok()?, fragen("/history?max_items=1").ok()?);
+    Some(auftraege_lesen(&schlange, &verlauf, &b.bildmodelle))
 }
 
 fn auftraege_lesen(schlange: &Value, verlauf: &Value, modelle: &[BildModell]) -> Auftraege {
@@ -112,7 +113,7 @@ pub fn freigeben() {
     let url = einstellungen_laden().comfy_url;
     if erreichbar(&url) {
         let _ = netz::agent_lokal(Duration::from_secs(30))
-            .post(&format!("{url}/free"))
+            .post(&format!("{url}/api/free"))
             .header("Content-Type", "application/json")
             .send(r#"{"unload_models": true, "free_memory": true}"#);
         std::thread::sleep(Duration::from_secs(2));

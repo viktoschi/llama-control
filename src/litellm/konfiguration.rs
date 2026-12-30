@@ -1,8 +1,9 @@
-//! Die config.yaml fuer LiteLLM: lokale Modelle und Bildmodelle ueber die Weiche, dazu die Cloud-Anbieter.
+//! Die config.yaml fuer LiteLLM: Sprach- und Bildmodelle, Stimmen und Diktat ueber die Weiche, dazu die Cloud-Anbieter.
 
 use super::anbieter::{self, Anbieter, ausgabe_begrenzen, modelle_abfragen};
 use super::umgebung;
 use crate::analyse::faehigkeiten;
+use crate::audio::{self, Tonmodell};
 use crate::comfy::{self, BildModell};
 use crate::konfig::{self, Modell};
 use serde_json::{Value, json};
@@ -18,6 +19,7 @@ pub fn konfiguration(weiche_port: u16) -> (Value, Vec<String>) {
     let angeboten = lokale.iter().filter(|m| m.vorhanden() && m.litellm != Some(false));
     let mut modelle: Vec<Value> = angeboten.map(|m| lokales_modell(m, &weiche)).collect();
     modelle.extend(comfy::angebotene_modelle().iter().map(|b| bildmodell(b, &weiche)));
+    modelle.extend(audio::angebotene().iter().map(|m| tonmodell(m, &weiche)));
 
     let mut hinweise = Vec::new();
     let env = umgebung();
@@ -57,6 +59,14 @@ fn bildmodell(b: &BildModell, weiche: &str) -> Value {
         "model_name": anbieter::name_bild(b),
         "litellm_params": {"model": format!("openai/{}", b.id), "api_base": weiche, "api_key": "lokal", "timeout": GRENZE},
         "model_info": {"mode": "image_generation", "description": b.name},
+    })
+}
+
+fn tonmodell(m: &Tonmodell, weiche: &str) -> Value {
+    json!({
+        "model_name": anbieter::name_ton(m),
+        "litellm_params": {"model": format!("openai/{}", m.id), "api_base": weiche, "api_key": "lokal", "timeout": GRENZE},
+        "model_info": {"mode": m.art.litellm(), "description": m.name},
     })
 }
 

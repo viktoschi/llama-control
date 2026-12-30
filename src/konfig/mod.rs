@@ -1,6 +1,6 @@
 //! Was Llama Control sich merkt. Jede Datei hat hier ihr Modul:
 //! `modelle` modelle.json, `profile` profile\<id>\<Name>.json, `einstellungen` einstellungen.json,
-//! `ordner` wo llama.cpp, die Modelle und LiteLLM liegen, `dateien` das Lesen und Schreiben selbst.
+//! `ordner` wo llama.cpp, die Modelle, LiteLLM und audio.cpp liegen, `dateien` das Lesen und Schreiben selbst.
 
 mod dateien;
 mod einstellungen;

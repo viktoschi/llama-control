@@ -166,9 +166,13 @@ pub fn profile_liste(modell: &Modell) -> Vec<String> {
 }
 
 pub fn profil_laden(modell: &Modell, name: &str) -> Profil {
-    let mut p = json_laden(&profil_pfad(&modell.id, name)).unwrap_or_else(|| Profil::fuer(modell));
-    p.name = name.to_string();
-    p
+    profil_gespeichert(&modell.id, name).unwrap_or_else(|| Profil { name: name.into(), ..Profil::fuer(modell) })
+}
+
+/// Das Profil, wie es in seiner Datei steht; None ohne Datei
+pub fn profil_gespeichert(modell_id: &str, name: &str) -> Option<Profil> {
+    let p: Profil = json_laden(&profil_pfad(modell_id, name))?;
+    Some(Profil { name: name.into(), ..p })
 }
 
 /// Das zuletzt benutzte Profil des Modells

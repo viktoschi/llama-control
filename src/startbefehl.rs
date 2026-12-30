@@ -46,6 +46,13 @@ pub fn erlaubte_herkunft(port: u16) -> String {
     format!("http://host.docker.internal:{port}")
 }
 
+/// Wie viele Zwischenstaende llama-server je Gespraech behaelt. Modelle mit eigenem Zustand (Qwen4) oder gleitendem Fenster
+/// koennen nur von dort aus weiterlesen, sonst laesen sie den ganzen Text neu. Sie liegen im RAM, zaehlen aber nicht zum
+/// Prompt-Cache: Bei Qwen4 sind es je Stand 70 MiB und dazu 5 KiB je Token, mit der Vorgabe von 32 also viele GB.
+fn zwischenstaende(p: &Profil) -> i32 {
+    (p.cache_ram_mib / 256).clamp(4, 32)
+}
+
 /// Argumente fuer llama-server, ohne den Programmnamen
 pub fn bauen(modell: &Modell, a: &Analyse, p: &Profil, plan: &Plan, e: &Einstellungen) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
@@ -65,7 +72,11 @@ pub fn bauen(modell: &Modell, a: &Analyse, p: &Profil, plan: &Plan, e: &Einstell
     let nur_cpu = plan.modus == Modus::Cpu;
     let mmap = plan.modus == Modus::Cache || (q.ngl < 999 && !nur_cpu);
     add(&[&"--load-mode", &if mmap { "mmap" } else { "dio" }]);
-    add(&[&"--cache-ram", &p.cache_ram_mib, &"-lv", &4]);
+    add(&[&"--cache-ram", &p.cache_ram_mib]);
+    if !["--ctx-checkpoints", "--swa-checkpoints", "-ctxcp"].iter().any(|n| p.extra.contains(n)) {
+        add(&[&"--ctx-checkpoints", &zwischenstaende(p)]);
+    }
+    add(&[&"-lv", &4]);
     if nur_cpu {
         add(&[&"-dev", &"none"]);
     }
@@ -140,12 +151,16 @@ mod tests {
         let a = Analyse { experten_mib: 10_000.0, ..Default::default() };
         let text = |p: &Profil, plan: &Plan| als_text(Path::new(r"C:\l.exe"), &bauen(&modell, &a, p, plan, &Einstellungen::default()));
         let t = text(&p, &Plan { bild_an: true, ..Default::default() });
-        assert!(t.starts_with(r#""C:\l.exe" -m "D:\mein modell.gguf" --load-mode dio --cache-ram 2048"#), "{t}");
+        assert!(t.starts_with(r#""C:\l.exe" -m "D:\mein modell.gguf" --load-mode dio --cache-ram 2048 --ctx-checkpoints 8 -lv 4"#), "{t}");
         assert!(t.contains("--mmproj b.gguf --no-mmproj-offload --temp 0.8 --top-p 0.95"), "{t}");
         assert!(t.ends_with(r#"--seed -1 -n -1 --x "a b""#), "{t}");
         assert!(t.contains("--port 8080 ") && t.contains("--cors-origins http://host.docker.internal:8080 "), "{t}");
         let eigene = Profil { extra: "--cors-origins https://chat.example".into(), ..Default::default() };
         assert_eq!(text(&eigene, &Plan::default()).matches("--cors-origins").count(), 1, "die eigene Angabe gilt");
+        let eigene = Profil { extra: "-ctxcp 3".into(), ..Default::default() };
+        assert!(!text(&eigene, &Plan::default()).contains("--ctx-checkpoints"), "auch hier");
+        let staende = |cache_ram_mib| zwischenstaende(&Profil { cache_ram_mib, ..Default::default() });
+        assert_eq!([0, 2048, 8192, 32_768, -1].map(staende), [4, 8, 32, 32, 4]);
 
         let werkzeuge = |agent| bauen(&modell, &a, &p, &Plan::default(), &Einstellungen { agent, websuche: true, ..Default::default() });
         let mit_agent = werkzeuge(true).join(" ");

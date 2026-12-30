@@ -1,8 +1,9 @@
 //! LiteLLM als gemeinsamer Eingang fuer OpenCode & Co. Hier: seine Dateien, die Schluessel und der Dienst selbst.
-//! Daneben `anbieter` (Cloud-Anbieter und Modellnamen), `konfiguration` (die erzeugte config.yaml) und
-//! `installation` (Python, Version, Update).
+//! Daneben `anbieter` (Cloud-Anbieter und Modellnamen), `konfiguration` (die erzeugte config.yaml),
+//! `installation` (Python, Version, Update) und `bedarf` (erst mit der ersten Anfrage starten).
 
 mod anbieter;
+pub mod bedarf;
 mod installation;
 mod konfiguration;
 
@@ -12,10 +13,10 @@ pub use konfiguration::konfiguration;
 
 use crate::kern::{Art, Geteilt};
 use crate::prozess::{Anlauf, Dienstprozess};
-use crate::{konfig, system, threads, weiche};
+use crate::{konfig, netz, system, threads, weiche};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ static PROZESS: Dienstprozess = Dienstprozess::neu();
 static STARTET: Mutex<()> = Mutex::new(());
 /// von Hand gestoppt: Neu einlesen startet LiteLLM dann nicht wieder
 static MANUELL_AUS: AtomicBool = AtomicBool::new(false);
+/// Port des laufenden LiteLLM; der eingestellte, ausser es startet erst bei Bedarf
+static PORT: AtomicU16 = AtomicU16::new(0);
 /// Name des Schluessels, mit dem sich Programme bei LiteLLM anmelden
 pub const MASTER_KEY: &str = "LITELLM_MASTER_KEY";
 
@@ -98,8 +101,26 @@ pub fn neu_starten(z: &Geteilt) {
 /// Von Hand anhalten: bleibt aus, bis jemand startet
 pub fn anhalten(z: &Geteilt) {
     MANUELL_AUS.store(true, Ordering::Relaxed);
+    let _ = bedarf::einrichten(None, z);
     stoppen();
     z.log("LiteLLM angehalten", Art::Info);
+}
+
+/// Umstellen, ob LiteLLM erst mit der ersten Anfrage startet. Lief oder wartete es, gilt das sofort.
+pub fn bei_bedarf_setzen(an: bool, z: &Geteilt) {
+    let _sperre = sperre();
+    let bereit = pid().is_some() || bedarf::wartet();
+    konfig::einstellungen_aendern(|e| e.litellm_bei_bedarf = an);
+    if !bereit {
+        return;
+    }
+    // beide wollen denselben Port
+    stoppen();
+    let _ = bedarf::einrichten(None, z);
+    if let Some(s) = starten_gesperrt(z, !an) {
+        let z = z.clone();
+        threads::im_hintergrund(move || abwarten(&z, &s));
+    }
 }
 
 pub fn stoppen() {
@@ -126,10 +147,25 @@ fn starten(z: &Geteilt, erzwingen: bool) {
     }
 }
 
+/// Fuer eine wartende Anfrage: LiteLLM starten, falls es nicht laeuft, und den Port nennen, auf dem es antwortet
+fn starten_und_abwarten(z: &Geteilt) -> Option<u16> {
+    if pid().is_none() {
+        if MANUELL_AUS.load(Ordering::Relaxed) {
+            return None;
+        }
+        z.log("LiteLLM startet für eine Anfrage …", Art::Info);
+        let start = starten_gesperrt(z, true)?;
+        if !matches!(abwarten(z, &start), Anlauf::Bereit) {
+            return None;
+        }
+    }
+    Some(PORT.load(Ordering::Relaxed))
+}
+
 /// None, wenn nichts zu starten war oder es nicht ging (dann steht der Grund im Protokoll)
 fn starten_gesperrt(z: &Geteilt, erzwingen: bool) -> Option<Start> {
     let e = konfig::einstellungen_laden();
-    if !erzwingen && !e.litellm && pid().is_none() {
+    if !erzwingen && !e.litellm && pid().is_none() && !bedarf::wartet() {
         return None;
     }
     let nicht = |text: String, art| {
@@ -148,26 +184,43 @@ fn starten_gesperrt(z: &Geteilt, erzwingen: bool) -> Option<Start> {
     if geaendert && let Err(f) = konfig::text_speichern(&config_pfad(), &neu) {
         return nicht(format!("LiteLLM-Konfiguration nicht geschrieben: {f}"), Art::Fehler);
     }
-    let soll_laufen = !MANUELL_AUS.load(Ordering::Relaxed) && (geaendert || pid().is_none());
+    let von_hand_aus = MANUELL_AUS.load(Ordering::Relaxed);
+    if e.litellm_bei_bedarf && !von_hand_aus {
+        // Der Port gehoert dem Eingang; LiteLLM selbst startet erst mit einer Anfrage
+        let wartete = bedarf::wartet();
+        if let Err(f) = bedarf::einrichten(Some(e.litellm_port), z) {
+            return nicht(f, Art::Fehler);
+        }
+        if !erzwingen && pid().is_none() {
+            if !wartete {
+                z.log(format!("LiteLLM wartet auf Port {} und startet mit der ersten Anfrage", e.litellm_port), Art::Info);
+            }
+            return None;
+        }
+    }
+    let soll_laufen = !von_hand_aus && (geaendert || pid().is_none());
     if !erzwingen && !soll_laufen {
         return None;
     }
     stoppen();
-    if let Some(wer) = port_belegt(e.litellm_port) {
-        return nicht(format!("LiteLLM startet nicht: Port {} ist von {wer} belegt.", e.litellm_port), Art::Fehler);
+    let port = if e.litellm_bei_bedarf { netz::freier_port() } else { e.litellm_port };
+    if let Some(wer) = port_belegt(port) {
+        return nicht(format!("LiteLLM startet nicht: Port {port} ist von {wer} belegt."), Art::Fehler);
     }
+    bedarf::benutzt();
+    PORT.store(port, Ordering::Relaxed);
     let mut befehl = programm();
     befehl
         .arg("--config")
         .arg(config_pfad())
-        .args(["--host", "127.0.0.1", "--port", &e.litellm_port.to_string()])
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .current_dir(ordner())
         .env("LITELLM_LOG", "WARNING")
         .env("GENERIC_LOGGER_ENDPOINT", format!("http://127.0.0.1:{}/nutzung", e.weiche_port))
         .env("GENERIC_LOGGER_HEADERS", format!("{}={}", weiche::MELDE_KOPF, *weiche::MELDE_SCHLUESSEL))
         .envs(umgebung());
     match PROZESS.starten(&mut befehl, &log_pfad(), "LiteLLM-Start") {
-        Ok(pid) => Some(Start { pid, port: e.litellm_port, modelle: konf["model_list"].as_array().map_or(0, Vec::len) }),
+        Ok(pid) => Some(Start { pid, port, modelle: konf["model_list"].as_array().map_or(0, Vec::len) }),
         Err(f) => nicht(format!("LiteLLM startet nicht: {f}"), Art::Fehler),
     }
 }
@@ -191,6 +244,7 @@ fn abwarten(z: &Geteilt, s: &Start) -> Anlauf {
     anlauf
 }
 
+/// Irgendein Port, auf dem gerade niemand lauscht; 0, wenn Windows keinen hergibt
 /// Wer den Port nach kurzer Wartezeit noch belegt (ein eben beendetes LiteLLM braucht einen Moment)
 fn port_belegt(port: u16) -> Option<String> {
     for _ in 0..6 {

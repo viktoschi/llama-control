@@ -1,6 +1,6 @@
 //! Aufrufe ohne das Hauptfenster: `--mcp`, `--websuche`, `--arbeitsordner <Ordner>`, `--bildwerkzeug <Port>`,
 //! `--schnellchat`, `--plan [Modell-id]`, `--update-pruefen`. In Debug-Builds auch `--einrichten …` (Schritte der
-//! Einrichtung) und der Ersatz fuer llama-server (`attrappe`).
+//! Einrichtung) und der Ersatz fuer llama-server und audio.cpp (`attrappe`).
 
 use crate::analyse::Analyse;
 use crate::konfig::{self, Modell};
@@ -14,10 +14,15 @@ pub fn ausfuehren(argv: &[String]) -> bool {
     #[cfg(debug_assertions)]
     if crate::attrappe::aktiv() {
         if stelle("--version").is_some() {
+            println!("audio.cpp 0.9.8");
             return true;
         }
         if stelle("--alias").is_some() {
             crate::attrappe::lauf(argv);
+            return true;
+        }
+        if stelle("--ui-management").is_some() {
+            crate::attrappe::audio_lauf(argv);
             return true;
         }
     }
@@ -110,12 +115,13 @@ fn plan_ausgeben(m: &Modell, a: &Analyse, ms: u128, speicher: &Speicher) {
     println!("  {}", startbefehl::als_text(&server, &startbefehl::bauen(m, a, &p, &plan, &konfig::einstellungen_laden())));
 }
 
-/// `--einrichten llama | llama-version <Build> | selbstupdate <Modell> <Profil> | modelle <Ordner> | huggingface [Suchtext | anbieter/name] | vergleich <Modell-id> | litellm | litellm-version <Version> | comfy <Ordner> | entpacken <7z> <Ziel>`;
+/// `--einrichten llama | llama-version <Build> | selbstupdate <Modell> <Profil> | modelle <Ordner> | huggingface [Suchtext | anbieter/name] | vergleich <Modell-id> [aufgaben] | aufgaben <Port> [Durchgaenge [Name]] | litellm | litellm-version <Version> | comfy <Ordner> | tonmodell <Paket> | vorlagen [Suchtext] | entpacken <7z> <Ziel>`;
 /// mit LLAMA_CONTROL_DATEN in einem Testordner
 #[cfg(debug_assertions)]
 fn einrichten(a: &[String]) {
     use crate::modelldownload::{Download, Lage};
-    use crate::{comfy, fenster, huggingface, kern, litellm, pakete, selbstupdate, startmodelle, vergleich::Vergleich, vorgang::Vorgang};
+    use crate::{audio, aufgaben, comfy, fenster, huggingface, kern, litellm, netz, pakete, selbstupdate, startmodelle};
+    use crate::{vergleich::Vergleich, vorgang::Vorgang};
     use std::path::Path;
     let z = kern::Geteilt::default();
     let angabe = |i: usize| Path::new(a.get(i).map_or("", String::as_str));
@@ -123,13 +129,13 @@ fn einrichten(a: &[String]) {
         "llama" => {
             let f = llamacpp::neueste_fassung()?;
             println!("{} {} {:?}", f.build, f.variante, f.pakete.iter().map(|p| &p.name).collect::<Vec<_>>());
-            llamacpp::installieren(&llamacpp::herunterladen(&f, v)?)?;
+            llamacpp::installieren(&pakete::alle_holen(&f.pakete, v)?)?;
             Ok(format!("{:?}", llamacpp::installierter_build()))
         }
         "llama-version" => {
             let f = llamacpp::fassung(a[1].parse().map_err(|_| "Build als Zahl angeben")?)?;
             println!("{:?}", f.pakete.iter().map(|p| &p.name).collect::<Vec<_>>());
-            llamacpp::installieren(&llamacpp::herunterladen(&f, v)?)?;
+            llamacpp::installieren(&pakete::alle_holen(&f.pakete, v)?)?;
             Ok(format!("{:?}", llamacpp::installierter_build()))
         }
         // neues Release laden, die eigene exe ersetzen und als neue Version mit diesem Modell und Profil starten
@@ -139,6 +145,12 @@ fn einrichten(a: &[String]) {
             let wieder = selbstupdate::Wieder { modell: Some((a[1].clone(), a[2].clone())), ..Default::default() };
             selbstupdate::neu_starten(&exe, &wieder)?;
             Ok(format!("v{} eingespielt", neu.version))
+        }
+        // danach soll audio.cpp noch laufen
+        "tonmodell" => {
+            let geladen = audio::modell_holen(&a[1], &a[1], v, &z)?;
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            Ok(format!("{geladen} PID danach: {:?}", audio::pid()))
         }
         "modelle" => {
             konfig::ordner_setzen(|e| e.modell_ordner = a[1].clone());
@@ -190,7 +202,7 @@ fn einrichten(a: &[String]) {
             let (zustand, kern) = kern::starten(fenster::Fenster::neu().0);
             let vergleich = Vergleich::neu(zustand.clone(), kern.clone(), konfig::daten_pfad("vergleiche.json"));
             let profile = konfig::profile_liste(&modell).iter().map(|n| konfig::profil_laden(&modell, n)).collect();
-            vergleich.starten(&modell, profile);
+            vergleich.starten(&modell, profile, a.get(2).is_some());
             let mut zuletzt = String::new();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -206,6 +218,33 @@ fn einrichten(a: &[String]) {
                 }
             }
         }
+        // die Aufgaben mit einem llama-server, der schon laeuft; zeigt bei jeder misslungenen den Ablauf
+        "aufgaben" => {
+            let url = format!("http://127.0.0.1:{}/v1/chat/completions", a[1]);
+            let mut stand = aufgaben::Stand::default();
+            for keim in 1..=a.get(2).and_then(|n| n.parse().ok()).unwrap_or(1) {
+                for aufgabe in aufgaben::ALLE.iter().filter(|x| a.get(3).is_none_or(|nur| x.name.contains(nur.as_str()))) {
+                    let (beginn, mut ablauf) = (Instant::now(), Vec::new());
+                    let ergebnis = aufgabe.loesen(keim, |anfrage| {
+                        let gesagt = anfrage["messages"].as_array().cloned().unwrap_or_default();
+                        let antwort = netz::json(netz::agent_lokal(std::time::Duration::from_secs(300)).post(&url).send_json(&anfrage));
+                        ablauf = gesagt;
+                        ablauf.extend(antwort.iter().map(|a| a["choices"][0]["message"].clone()));
+                        antwort
+                    })?;
+                    println!("{keim} {:20} {ergebnis:?} {:.1} s", aufgabe.name, beginn.elapsed().as_secs_f64());
+                    if ergebnis.is_err() {
+                        for n in ablauf.iter().skip(1) {
+                            let rufe = n["tool_calls"].as_array().into_iter().flatten().map(|r| r["function"].to_string());
+                            let text = rufe.fold(format!("{} {}", n["role"], n["content"]), |text, ruf| text + "\n      -> " + &ruf);
+                            println!("    {}", text.chars().take(900).collect::<String>());
+                        }
+                    }
+                    stand.eintragen(aufgabe, ergebnis, beginn.elapsed().as_secs_f64());
+                }
+            }
+            Ok(format!("{} von {} in {:.0} s", stand.geschafft(), stand.versucht, stand.sekunden))
+        }
         "litellm" => litellm::einrichten(v, &z),
         "litellm-version" => litellm::installieren(&a[1], &z),
         "comfy" => comfy::uebernehmen(angabe(1)),
@@ -217,6 +256,16 @@ fn einrichten(a: &[String]) {
                 println!("{}", serde_json::json!({"modell": m, "ablauf": comfy::arbeitsablauf(m, &auftrag)}));
             }
             Ok(format!("{:?}", fund.unvollstaendig))
+        }
+        // was ComfyUI an Vorlagen mitbringt: Dateien da/noetig, GB, Name, Titel
+        "vorlagen" => {
+            let mut alle = comfy::vorlagen(&comfy::einstellungen_laden())?;
+            alle.retain(|m| m.passt_zu(a.get(1).map_or("", String::as_str)));
+            for m in &alle {
+                let da = m.dateien.len() - m.fehlende().count();
+                println!("{:?} {da}/{} {} {} | {}", m.gebiet, m.dateien.len(), m.rest() >> 30, m.name, m.titel);
+            }
+            Ok(format!("{} Vorlagen", alle.len()))
         }
         "entpacken" => pakete::siebenz_entpacken(angabe(1), angabe(2), v).map(|()| format!("{:?}", v.stand().fortschritt)),
         x => Err(format!("unbekannt: {x}")),

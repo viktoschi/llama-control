@@ -17,6 +17,8 @@ const BILD_PUFFER_MIB: f64 = 265.0;
 const CUDA_MIB: f64 = 250.0;
 /// kleiner wird der Experten-Cache nie angelegt
 const CACHE_MINDESTENS_MIB: f64 = 2000.0;
+/// So viel soll Windows anderen Programmen noch geben koennen, wenn das Modell geladen ist
+const ZUSAGE_UEBRIG_MIB: f64 = 4096.0;
 
 // ---------------------------------------------------------------- Vorhersage
 
@@ -74,6 +76,8 @@ pub struct Messung {
     pub vorhersage: Option<Vorhersage>,
     /// Bildteil auf der GPU, wie er geplant war; in der Gesamtsumme enthalten
     pub bild_mib: f64,
+    /// so lange dauert das Laden ueblicherweise (Sekunden); 0 = unbekannt
+    pub laden_s: f64,
     pub datum: String,
 }
 
@@ -93,6 +97,7 @@ impl Messung {
             gpu_gesamt_mib: zuwachs.max(mindestens),
             vorhersage: Some(vorhersage),
             bild_mib,
+            laden_s: 0.0,
             datum: zeit::datum_uhrzeit(),
         }
     }
@@ -291,14 +296,44 @@ impl Plan {
         self.gpu.iter().find(|t| t.0 == Teil::Bild).map_or(0.0, |t| t.1)
     }
 
+    /// Was Windows allen anderen Programmen noch zusagen kann, wenn das Modell geladen ist; None = unbekannt
+    fn zusage_danach(&self) -> Option<f64> {
+        // was per mmap eingeblendet ist, braucht keine Zusage
+        let ram = if self.modus == Modus::Cache { 0.0 } else { self.ram_bedarf() };
+        let z = self.speicher.zusage;
+        (z.frei > 0.0).then(|| z.frei + z.wachstum - self.gpu_bedarf() - ram)
+    }
+
+    /// Warnung, wenn nach dem Laden fuer andere Programme zu wenig uebrig bleibt
+    pub fn zusage_hinweis(&self) -> Option<String> {
+        let danach = self.zusage_danach().filter(|mib| *mib < ZUSAGE_UEBRIG_MIB)?;
+        let z = self.speicher.zusage;
+        let abhilfe = match z.volles_laufwerk {
+            Some(l) => format!("Schließe einige oder schaffe Platz auf {l}:, damit die Auslagerungsdatei von Windows wachsen kann."),
+            None => "Schließe einige oder erlaube Windows eine größere Auslagerungsdatei.".into(),
+        };
+        Some(if danach < 0.0 {
+            let rest = gb(z.frei + z.wachstum);
+            format!(
+                "Windows kann allen Programmen zusammen nur noch {rest} GB geben, und Grafikspeicher zählt dabei mit. Für dieses Modell reicht das nicht. {abhilfe}"
+            )
+        } else {
+            let rest = gb(danach);
+            format!(
+                "Ist das Modell geladen, kann Windows allen anderen Programmen zusammen nur noch {rest} GB geben. Brauchen sie mehr, stürzen sie ab. {abhilfe}"
+            )
+        })
+    }
+
     pub fn ampel(&self) -> Ampel {
         let (gpu, ram) = (self.gpu_bedarf(), self.ram_bedarf());
         let (gpu_frei, ram_frei) = (self.speicher.gpu_frei, self.speicher.ram_frei);
         // eingeblendete Experten (mmap) darf Windows verdraengen: nur "knapp", nie "passt nicht"
         let weich: f64 = self.ram.iter().filter(|t| t.0 == Teil::Experten && self.modus == Modus::Cache).map(|t| t.1).sum();
-        if gpu > gpu_frei * 1.03 || ram - weich > ram_frei * 1.05 {
+        let zusage = self.zusage_danach().unwrap_or(f64::MAX);
+        if gpu > gpu_frei * 1.03 || ram - weich > ram_frei * 1.05 || zusage < 0.0 {
             Ampel::Rot
-        } else if gpu > gpu_frei || ram > ram_frei * 0.9 {
+        } else if gpu > gpu_frei || ram > ram_frei * 0.9 || zusage < ZUSAGE_UEBRIG_MIB {
             Ampel::Gelb
         } else {
             Ampel::Gruen
@@ -425,13 +460,14 @@ pub fn planen(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messung
     restliches(plan, a, p)
 }
 
-/// Was nicht davon abhaengt, wo das Modell liegt: Engram, Trainingskontext und die Datei fuer DFlash
+/// Was nicht davon abhaengt, wo das Modell liegt: Engram, Zusagen von Windows, Trainingskontext und die Datei fuer DFlash
 fn restliches(mut plan: Plan, a: &Analyse, p: &Profil) -> Plan {
     plan.engram = engram_waehlen(&a.engramme, &p.engram).cloned();
     if let Some(e) = &plan.engram {
         let ort = if p.engram_ablage == "ram" { &mut plan.ram } else { &mut plan.ssd };
         ort.push((Teil::Engram, e.mib));
     }
+    plan.hinweise.extend(plan.zusage_hinweis());
     if p.kontext > a.kontext_max && a.kontext_max > 0 {
         plan.hinweise.push(format!("Kontext über dem Trainingswert des Modells ({}).", a.kontext_max));
     }
@@ -508,6 +544,13 @@ fn cache_planen(plan: &mut Plan, experten: f64, p: &Profil, platz: f64) {
     }
 }
 
+/// Liefe das Modell besser, wenn kein anderes Programm die Grafikkarte belegte?
+pub fn besser_allein(modell: &Modell, a: &Analyse, p: &Profil, messung: Option<&Messung>, speicher: &Speicher) -> bool {
+    let rechnen = |s: &Speicher| planen(modell, a, p, messung, s);
+    let (jetzt, allein) = (rechnen(speicher), rechnen(&speicher.an_gewoehnlichen_tagen()));
+    jetzt.modus != allein.modus || (jetzt.ampel() == Ampel::Rot && allein.ampel() != Ampel::Rot)
+}
+
 // ---------------------------------------------------------------- Eignung
 
 /// Wie ein Modell, das noch nicht geladen ist, auf diesem PC laufen wuerde
@@ -551,6 +594,7 @@ mod tests {
     use super::*;
     use crate::analyse::tests::zusatz;
     use crate::analyse::{Gewichte, Zusatzmodell};
+    use crate::speicher::Zusage;
 
     #[test]
     fn eignung_vor_dem_laden() {
@@ -620,6 +664,33 @@ mod tests {
         let p = rechnen(65_536, 18_000.0, &alt());
         assert_eq!((p.modus, p.kontext_gpu), (Modus::Cache, 0));
         assert!(p.fehlt_gpu > 2_500.0);
+    }
+
+    #[test]
+    fn windows_muss_das_modell_auch_zusagen_koennen() {
+        let mit = |zusage| planen(&Modell::default(), &analyse(), &profil("aus"), None, &Speicher { zusage, ..frei(23_000.0) });
+        let hinweis = |zusage| mit(zusage).hinweise.join(" ");
+        let braucht = mit(Zusage::default()).gpu_bedarf();
+        assert_eq!(hinweis(Zusage::default()), "", "unbekannt: keine Warnung auf Verdacht");
+        assert_eq!(hinweis(Zusage { frei: braucht + 5_000.0, ..Default::default() }), "");
+        assert_eq!(hinweis(Zusage { frei: 1_000.0, wachstum: braucht + 4_000.0, volles_laufwerk: None }), "", "die Datei kann wachsen");
+        let knapp = Zusage { frei: braucht, wachstum: 2_048.0, volles_laufwerk: Some('C') };
+        assert!(hinweis(knapp).contains("nur noch 2,0 GB") && hinweis(knapp).contains("Platz auf C:"), "{}", hinweis(knapp));
+        assert_eq!(mit(knapp).ampel(), Ampel::Gelb);
+        let zu_wenig = Zusage { frei: braucht - 1_000.0, ..Default::default() };
+        assert!(hinweis(zu_wenig).contains("reicht das nicht") && hinweis(zu_wenig).contains("größere Auslagerungsdatei"));
+        assert_eq!(mit(zu_wenig).ampel(), Ampel::Rot);
+    }
+
+    #[test]
+    fn warten_auf_comfyui_nur_wenn_es_hilft() {
+        let besser = |modus: &str, gpu_frei| {
+            besser_allein(&Modell::default(), &analyse(), &Profil { modus: modus.into(), ..profil("aus") }, None, &frei(gpu_frei))
+        };
+        assert!(!besser("auto", 23_000.0), "passt schon jetzt");
+        assert!(besser("auto", 3_000.0), "sonst laege es im RAM");
+        assert!(besser("gpu", 3_000.0), "sonst passte es nicht");
+        assert!(!besser("cpu", 3_000.0) && !besser("cache", 9_000.0), "braucht die Karte nicht ganz");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::kern::{Befehl, Zustand};
 use crate::konfig::{self, Empfehlung, Modell, Profil};
 use crate::plan::{Ampel, Modus, Plan, Teil, Vorhersage};
 use crate::speicher::gb;
-use crate::{litellm, llamacpp, startbefehl, weiche};
+use crate::{litellm, llamacpp, platz, startbefehl};
 use eframe::egui::{self, RichText};
 
 impl App {
@@ -114,8 +114,8 @@ impl App {
     /// Startet sofort, wenn es passt; sonst erst nachfragen und erklaeren
     fn starten_gefragt(&mut self, z: &Zustand) {
         match self.plan(z) {
-            // was ComfyUI noch belegt, macht der Start selbst frei
-            Some(p) if p.ampel() == Ampel::Rot && !weiche::comfy_haelt_speicher() => {
+            // was ComfyUI und audio.cpp noch belegen, macht der Start selbst frei
+            Some(p) if p.ampel() == Ampel::Rot && !platz::haelt_jemand() => {
                 self.dialog = Some(Dialog::PasstNicht { kontext: p.kontext_gpu })
             }
             _ => self.starten(z),
@@ -157,6 +157,9 @@ impl App {
         if a.kontext_max > 0 {
             kurz.push(format!("Kontext bis {}K", a.kontext_max / 1024));
         }
+        if let Some(m) = self.messungen.get(&modell.id).filter(|m| m.laden_s >= 1.0) {
+            kurz.push(format!("lädt in etwa {:.0} s", m.laden_s));
+        }
         mehr.push(modell.datei.clone());
         kurz.retain(|k| !k.is_empty());
         hinweis(ui, kurz.join(" · ")).on_hover_text(mehr.join("\n"));
@@ -181,9 +184,10 @@ impl App {
             let geaendert = self.profil != self.profil_gespeichert;
             let laeuft = !self.vergleich.vergleich.vorgang.frei();
             // gemessen wird, was gespeichert ist
-            if laeuft || (self.profile.len() > 1 && !geaendert) {
-                let hilfe = "misst, wie schnell jedes Profil ist und wie viel Speicher es braucht";
-                if knopf(ui, true, None, if laeuft { "Vergleich läuft …" } else { "Vergleichen" }).on_hover_text(hilfe).clicked() {
+            if laeuft || !geaendert {
+                let hilfe = "misst, wie schnell jedes Profil ist, wie viel Speicher es braucht und welche Aufgaben es löst";
+                let text = if self.profile.len() > 1 { "Vergleichen" } else { "Messen" };
+                if knopf(ui, true, None, if laeuft { "Messung läuft …" } else { text }).on_hover_text(hilfe).clicked() {
                     self.vergleich_oeffnen();
                 }
             }
@@ -217,8 +221,9 @@ impl App {
 /// Fortschritt beim Laden, danach Port und Tempo
 fn betriebszustand(ui: &mut egui::Ui, z: &Zustand) {
     if !z.bereit {
-        ui.add(fortschrittsbalken(z.fortschritt as f32 / 100.0));
-        hinweis(ui, format!("lädt … {} % · {} s", z.fortschritt, z.sekunden));
+        fortschrittsbalken(ui, z.fortschritt as f32 / 100.0, f32::INFINITY);
+        let von = if z.laden_s >= 1.0 { format!(" von etwa {:.0}", z.laden_s) } else { String::new() };
+        hinweis(ui, format!("lädt … {} % · {}{von} s", z.fortschritt, z.sekunden));
         return;
     }
     if z.schlaeft {

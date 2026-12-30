@@ -141,7 +141,7 @@ impl App {
         if let Some(min) = entladezeit(ui, "Textmodell entladen nach", self.einst.entladen_nach_min) {
             self.einstellen(|e| e.entladen_nach_min = min);
         }
-        if let Some(min) = entladezeit(ui, "ComfyUI entladen nach", self.einst.comfy_entladen_nach_min) {
+        if let Some(min) = entladezeit(ui, "Bild und Ton entladen nach", self.einst.comfy_entladen_nach_min) {
             self.einstellen(|e| e.comfy_entladen_nach_min = min);
         }
     }

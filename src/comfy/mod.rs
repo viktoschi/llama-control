@@ -1,16 +1,20 @@
 //! ComfyUI, das die Bilder rechnet. Hier: seine Einstellungen und die Bildmodelle (bilder.json).
-//! Daneben `installation` (Version, Installation, Update), `dienst` (starten, beenden, Speicher freigeben) und
-//! `rechnen` (aus einem Prompt ein Bild).
+//! Daneben `installation` (Version, Installation, Update), `dienst` (starten, beenden, Speicher freigeben), `rechnen`
+//! (aus einem Prompt ein Bild) und `vorlagen` (fertige Workflows, die ComfyUI mitbringt).
 
 mod dienst;
 mod familie;
 mod installation;
 mod rechnen;
+mod vorlagen;
 
 pub use dienst::*;
 pub use familie::*;
 pub use installation::*;
 pub use rechnen::*;
+#[cfg(test)]
+pub use vorlagen::tests as tests_vorlagen;
+pub use vorlagen::*;
 
 use crate::{argumente, konfig};
 use serde::{Deserialize, Serialize};

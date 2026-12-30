@@ -341,8 +341,17 @@ pub mod tests {
         datei("dflash", &werte, token)
     }
 
-    /// Mehrere Zahlen werden zu einer Liste
+    /// Fuer audio.cpp umgewandelt
+    pub fn fuer_audiocpp(familie: &str, name: &str) -> Vec<u8> {
+        datei_mit("audiocpp", &[("audiocpp.model_spec.family", familie), ("general.name", name)], &[], 1)
+    }
+
     fn datei(arch: &str, zahlen: &[(&str, &[u32])], token: u64) -> Vec<u8> {
+        datei_mit(arch, &[], zahlen, token)
+    }
+
+    /// Mehrere Zahlen werden zu einer Liste
+    fn datei_mit(arch: &str, texte: &[(&str, &str)], zahlen: &[(&str, &[u32])], token: u64) -> Vec<u8> {
         let text = |t: &str| [&(t.len() as u64).to_le_bytes()[..], t.as_bytes()].concat();
         let wert = |name: &str, typ: u32, bytes: &[u8]| [&text(name), &typ.to_le_bytes()[..], bytes].concat();
         let liste = |typ: u32, n: u64, bytes: &[u8]| [&typ.to_le_bytes()[..], &n.to_le_bytes(), bytes].concat();
@@ -356,6 +365,7 @@ pub mod tests {
             wert(&eigen("lang"), 9, &liste(0, 5000, &[7; 5000])),
         ];
         werte.push(wert("tokenizer.ggml.tokens", 9, &liste(0, token, &vec![7; token as usize])));
+        werte.extend(texte.iter().map(|(name, t)| wert(name, 8, &text(t))));
         werte.extend(zahlen.iter().map(|(name, z)| {
             let bytes: Vec<u8> = z.iter().flat_map(|z| z.to_le_bytes()).collect();
             if z.len() == 1 { wert(&eigen(name), 4, &bytes) } else { wert(&eigen(name), 9, &liste(4, z.len() as u64, &bytes)) }

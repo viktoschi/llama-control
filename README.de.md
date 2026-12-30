@@ -1,34 +1,40 @@
 # Llama Control
 
 **Windows-Programm für lokale Sprachmodelle mit llama.cpp: Speicherplan vor dem Start, automatischer Modellwechsel und eine
-gemeinsame Adresse für alle Modelle.** In Rust geschrieben (egui), ohne Weboberfläche.
+gemeinsame Adresse für alle Modelle.** Bilder und Videos kommen von ComfyUI, Stimmen und Musik von audio.cpp. In Rust geschrieben
+(egui), ohne Weboberfläche.
 
 [English version](README.md) · [Download](https://github.com/viktoschi/llama-control/releases/latest) · [MITNC-1.0-Lizenz](LICENSE)
 
 ![Modellansicht mit Speicherplan](docs/models.png)
 
+![Vorlagen von ComfyUI mit Größe der Modelle](docs/templates.png)
+
+![Modelle zum Vorlesen, Mitschreiben und für Musik](docs/audio.png)
+
 ![Verbrauch je Tag und Modell](docs/usage.png)
 
-<sub>Beide Bilder zeigen Beispielwerte.</sub>
+<sub>Die Bilder zeigen Beispielwerte.</sub>
 
 ## Einrichten
 
 1. Zip vom [neuesten Release](https://github.com/viktoschi/llama-control/releases/latest) in einen eigenen Ordner entpacken.
    Die Einstellungen liegen neben der exe. Die exe ist nicht signiert, Windows warnt deshalb eventuell; eine SHA256-Datei liegt bei.
 2. `LlamaControl.exe` starten und der Einrichtung folgen: llama.cpp installieren, Modellordner füllen oder wählen, auf Wunsch
-   LiteLLM und ComfyUI dazu. Alles landet unterhalb dieses Ordners (`llama.cpp`, `modelle`, `litellm`,
-   `ComfyUI_windows_portable`); bei jedem Schritt geht auch ein eigener Ordner oder eine vorhandene Installation.
+   LiteLLM, ComfyUI und audio.cpp dazu. Alles landet unterhalb dieses Ordners (`llama.cpp`, `modelle`, `litellm`,
+   `ComfyUI_windows_portable`, `audio.cpp`); bei jedem Schritt geht auch ein eigener Ordner oder eine vorhandene Installation.
 
 Nötig sind Windows 10 oder 11 und am besten eine NVIDIA-Karte. Auf dem PC muss sonst nichts installiert sein:
 - **llama.cpp** kommt von GitHub, passend zum Treiber und samt CUDA-Laufzeit (ohne NVIDIA-Karte die Vulkan-Fassung).
 - **LiteLLM** bringt über [uv](https://github.com/astral-sh/uv) sein eigenes Python mit; dabei entsteht ein zufälliger Zugangsschlüssel.
 - **ComfyUI** ist die portable Fassung für NVIDIA. Aktualisiert wird mit dessen eigenem Updater (stabile Fassung, mit Sicherungszweig).
+- **[audio.cpp](https://github.com/0xShug0/audio.cpp)** kommt wie llama.cpp von GitHub, passend zum Treiber oder als Vulkan-Fassung.
 
 Startoptionen von ComfyUI stehen im Reiter „Startoptionen“, darunter ein eigener Ordner für alle Bildmodelle (`--models-directory`).
 Für llama-server gibt es je Profil „Weitere Argumente“ unter „Erweitert“.
 
 Alle Downloads von GitHub werden mit der SHA-256-Summe verglichen. Eigene Ordner stehen in `einstellungen.json`
-(`llama_ordner`, `modell_ordner`, `litellm_ordner`) und `bilder.json` (`comfy_ordner`).
+(`llama_ordner`, `modell_ordner`, `litellm_ordner`, `audio_ordner`, `audio_modelle`) und `bilder.json` (`comfy_ordner`).
 
 **Hilfe für Einsteiger:** Info-Symbole erklären jede Einstellung mit einer Empfehlung, jeder Reiter hat eine Einführung. Das
 Fragezeichen oben schaltet beides ab und wieder an. Die Texte stehen in `src\ui\hilfe.rs`.
@@ -40,11 +46,12 @@ Fenster schließen = weiter im **Infobereich** neben der Uhr
 Modell wechseln, Mit Windows starten, Dunkler Modus, Beenden. Linksklick öffnet das Fenster.
 Eine zweite Instanz holt nur das Fenster der ersten nach vorn.
 
-Das Fenster hat oben vier Reiter: **Modelle**, **LiteLLM**, **ComfyUI** und **Einstellungen** (Llama Control und llama.cpp
-mit Version und Update, Chat, Laden und Entladen).
-Nach neuen Versionen von llama.cpp, LiteLLM, ComfyUI und sich selbst sieht es beim Start und einmal am Tag; dann steht unter dem
-Reiter „… verfügbar“. Installiert wird erst auf Klick.
-Unter jedem Namen steht der Zustand, rechts daneben GPU- und RAM-Belegung. Unten zeigt eine Zeile die letzte Meldung; ein Klick auf den Pfeil öffnet das Protokoll.
+Das Fenster hat oben fünf Reiter: **Modelle**, **LiteLLM**, **ComfyUI**, **audio.cpp** und **Einstellungen** (Llama Control und
+llama.cpp mit Version und Update, Chat, Laden und Entladen).
+Nach neuen Versionen von llama.cpp, LiteLLM, ComfyUI, audio.cpp und sich selbst sieht es beim Start und einmal am Tag; dann steht
+unter dem Reiter „… verfügbar“. Installiert wird erst auf Klick.
+Unter jedem Namen steht der Zustand, rechts daneben GPU- und RAM-Belegung. Unten zeigt eine Zeile die letzte Meldung und rechts
+Temperatur und Leistung der Grafikkarte; ein Klick auf den Pfeil öffnet das Protokoll.
 Es steht mit Datum auch in `logs\llama-control.log` und übersteht Neustart und Absturz. Darin steht auch, wann der PC im
 Standby war und wann Llama Control selbst plötzlich viel mehr Speicher belegt.
 
@@ -75,6 +82,11 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
   Attention-Schichten, Sliding Window (Muster je Schicht, Gemma 3 fest 5:1, Schleifen bei Inkling).
 - **Speicherplan** vor dem Start: je ein Balken für GPU und RAM, Ampel (passt / knapp / passt nicht), Einzelheiten beim Überfahren.
   Werte: Messung vom letzten Start > `kv_kib_je_token` in `modelle.json` > Schätzung aus dem GGUF.
+  Er warnt auch, wenn Windows danach kaum noch Speicher zusagen kann. RAM und Auslagerungsdatei zählen dabei zusammen, und
+  belegter Grafikspeicher zählt mit; ist beides verplant, stürzen andere Programme ab.
+- **Zwischenstände begrenzt:** llama-server hält je Gespräch bis zu 32 Zwischenstände im RAM, bei Qwen4 mit je 70 MiB und mehr. Sie zählen
+  nicht zum Prompt-Cache. Llama Control richtet ihre Zahl nach dessen Größe (`--ctx-checkpoints` 4 bis 32); eine eigene Angabe
+  unter „Weitere Argumente“ gilt.
 - **Verteilung:** automatisch, nur GPU, nur CPU (Grafikkarte bleibt frei) oder Experten-Cache (`-cmoe --moe-cache-mib`). Die Automatik
   legt lieber den Bildteil auf die CPU, als in den Cache-Modus zu gehen.
 - **Engram-Wahl:** alle Fassungen im Modellordner und in `engram\` (eingebaut IQ4_NL, Q5_1, Q8_0, BF16) mit
@@ -95,6 +107,8 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
   kommen mit. Modelle, die ein Konto verlangen, gehen nicht.
 - **Profile vergleichen:** Hat ein Modell mehrere Profile, lädt „Vergleichen“ eines nach dem anderen, misst Lesen und Schreiben in
   Token/s, GPU und RAM und merkt sich die Werte in `vergleiche.json`. Danach läuft wieder, was vorher lief.
+  Mit **Aufgaben** löst jedes Profil dazu zwölf Aufträge mit Werkzeugen: Termine planen, in Dateien suchen, bei falschen Angaben
+  nachfragen. Dateien, Kalender und Kontakte dafür sind erfunden und stehen nur im Speicher.
 - **Agent-Modus:** Im Chat darf das Modell Dateien lesen und schreiben, aber nur im Arbeitsordner. Ab Werk aus.
   Verlassen darf es ihn nur mit einem eigenen Haken, der auch Befehle erlaubt und beim Ausschalten verfällt. Die Werkzeuge sind ein eigener MCP-Server statt `--tools`, denn die kennen keine Ordnergrenze.
 - **Bilder im Chat:** Das Textmodell lässt ComfyUI malen, das Bild erscheint im Chat (`--bildwerkzeug`). Passen beide nicht zugleich auf die
@@ -103,9 +117,18 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
   Dann schläft das Textmodell dafür auch nicht ein.
 - **Websuche im Chat:** Der Schalter links gibt dem Chat im Browser die Suche von Exa, ohne Konto und ohne Einrichtung. Ab Werk
   aus, denn die Suchanfragen verlassen den PC. llama-server startet dafür `LlamaControl.exe --websuche` als MCP-Server.
+- **Vorlagen für Bilder, Videos, Musik und 3D:** Der Unterreiter „Vorlagen“ zeigt die Workflows, die ComfyUI mitbringt, und sagt, was
+  davon auf den PC passt. Fehlende Modelldateien lädt er von Hugging Face in die richtigen Unterordner, mit Prüfsumme und
+  fortsetzbar. „In ComfyUI öffnen“ startet ComfyUI und zeigt die Vorlage im Browser.
+- **Stimmen, Diktat und Musik:** audio.cpp liest vor, schreibt mit, singt und trennt Lieder in ihre Spuren. Im Reiter „audio.cpp“
+  stehen die Modelle nach ihrem Zweck, jedes mit einem Knopf zum Herunterladen, Laden oder Entladen. Ist eine Stimme geladen, lässt
+  sich dort wählen, wer vorliest, und gleich anhören; die Wahl gilt auch für Programme, die keine Stimme nennen. Bedient wird es im
+  Browser oder über die Weiche. Diktat nimmt WAV-Dateien an. Selbst umgewandelte Modelle (`audiocpp_gguf`), etwa ein eigenes
+  Training, brauchen nur im Modellordner zu liegen.
 - **Entladen bei Ruhe:** Kommt so lange keine Anfrage wie unter „Textmodell entladen nach“ eingestellt (Standard 30 Minuten), wird das
   Modell entladen. Gezählt werden auch Anfragen direkt an den llama-server (aus `/metrics`). Es betrifft nur Modelle, die
-  diese Steuerung gestartet hat. ComfyUI hat dafür eine eigene Zeit („ComfyUI entladen nach“), gezählt ab dem letzten Bild.
+  diese Steuerung gestartet hat. ComfyUI und audio.cpp haben dafür eine eigene Zeit („Bild und Ton entladen nach“), gezählt
+  ab dem letzten Auftrag.
 - **Verbrauch:** LiteLLM meldet nach jeder Anfrage die Tokenzahlen an die Weiche (`POST /nutzung`, nur mit Schlüssel);
   `nutzung.json` sammelt sie je Tag und Modell, ohne Texte. Anfragen an LiteLLM vorbei fehlen dort.
 - **Live:** Token/s (Prompt, Ausgabe) aus `/metrics`, RAM und GPU je Modell.
@@ -130,7 +153,8 @@ andere genügt die Adresse `http://127.0.0.1:8098/v1`, ein Schlüssel ist nicht 
 ```
 OpenCode ─► LiteLLM 127.0.0.1:4000 ─┬─► Cloud-Anbieter (aus litellm\anbieter.json + deren /models)
                                     ├─► Weiche 127.0.0.1:8098 ─► llama-server (lädt das verlangte Modell selbst)
-                                    └─► Weiche ─► ComfyUI (FLUX 3 Klein; Sprachmodell wird dafür entladen)
+                                    ├─► Weiche ─► ComfyUI (FLUX 3 Klein; Sprachmodell wird dafür entladen)
+                                    └─► Weiche ─► audio.cpp (Stimme und Diktat)
 ```
 
 - **Weiche** (`src/weiche.rs`, Port `weiche_port` in `einstellungen.json`, Standard 8098): OpenAI-kompatibel.
@@ -141,8 +165,12 @@ OpenCode ─► LiteLLM 127.0.0.1:4000 ─┬─► Cloud-Anbieter (aus litellm\
   es unsichtbar (Log `logs\comfyui.log`). Ein Wechsel wartet, bis laufende Antworten fertig sind (höchstens 20 Minuten).
   Der Schalter „Bei Anfragen laden“ (Reiter Modelle unten links, Infobereich, `POST 8099/auto_laden?an=0`)
   schaltet Laden, Wechseln und Bilder ab, etwa wenn andere Programme die Grafikkarte brauchen. Vor einem Sprachmodell gibt ComfyUI seinen Grafikspeicher ab (`/free`).
+  Rechnet dort noch ein Bild oder Video und reicht der Platz nicht für beides, wartet das Sprachmodell bis zu 10 Minuten (`src/platz.rs`).
   Bildmodelle stehen in `bilder.json`; „Bildmodelle suchen“ findet SDXL, FLUX 1, FLUX 2 Klein, FLUX 3 und Qwen-Image 2.1 im ComfyUI-Modellordner (am Inhalt der
   Datei erkannt, nur mit allen Zusatzdateien; LoRA und Vorspann je Eintrag möglich).
+- **audio.cpp:** `POST /v1/audio/speech` und `/v1/audio/transcriptions` der Weiche laden das verlangte Modell und starten audio.cpp bei
+  Bedarf. Seine eigene Oberfläche und alle übrigen Schnittstellen liegen auf Port 8097 (`audio_port`). Auch dort holt Llama Control
+  vor jedem Auftrag Platz auf der Grafikkarte (Log `logs\audio.log`).
 - **Fremde Webseiten bleiben draußen:** Ein Browser lässt jede Webseite Anfragen an den eigenen PC schicken. Weiche und
   Steuer-API lehnen sie ab, erlaubt sind nur Seiten von diesem PC. Ein llama-server nimmt im Browser nur seinen eigenen Chat an.
   Soll eine andere Chat-Oberfläche direkt mit ihm reden, gehört ihre Adresse in „Weitere Argumente“ (`--cors-origins http://…`).
@@ -154,7 +182,9 @@ OpenCode ─► LiteLLM 127.0.0.1:4000 ─┬─► Cloud-Anbieter (aus litellm\
   Abweichungen in `modelle.json` mit `"werkzeuge": false` bzw. `"denken": false`.
 - **LiteLLM** (Unterordner `litellm\` mit eigener venv, nicht im Repo): Llama Control schreibt `litellm\config.yaml`
   beim Start, bei „Neu einlesen“ und alle 6 Stunden und startet LiteLLM nur neu, wenn sich etwas geändert hat
-  (Log `logs\litellm.log`). Bedienung im Reiter **LiteLLM**, alles als Formular:
+  (Log `logs\litellm.log`). Mit „Erst mit der ersten Anfrage starten“ lauscht bis dahin Llama Control auf dem Port
+  (`src/litellm/bedarf.rs`); das spart rund 450 MB, die erste Anfrage dauert etwa 15 Sekunden länger.
+  Bedienung im Reiter **LiteLLM**, alles als Formular:
   - **Übersicht:** Status, Starten/Neu starten/Anhalten, Update (Versionen von PyPI, empfohlen ab 7 Tagen Alter,
     danach Prüfung auf fremde `.pth`-Dateien; startet die neue nicht, kommt die vorige zurück), Zugang für andere Programme.
   - **Modelle:** Tabellen für lokale Modelle, je Anbieter und Bildmodelle: an/aus, Name für Programme, Art
@@ -167,8 +197,8 @@ OpenCode ─► LiteLLM 127.0.0.1:4000 ─┬─► Cloud-Anbieter (aus litellm\
 - **Schlüssel:** `litellm\.env` (`LITELLM_MASTER_KEY`); eine gleichnamige Windows-Benutzervariable (z. B.
   `OPENAI_API_KEY`) hat Vorrang und wird bei jedem Start frisch aus der Registry gelesen.
 - Reiter **ComfyUI**: Status (eigenes oder außerhalb gestartetes ComfyUI), Starten/Beenden, Grafikspeicher
-  freigeben, Protokoll, Bildmodelle als Formular mit Dateiauswahl aus den ComfyUI-Ordnern.
-- Endet die Steuerung, enden LiteLLM und ein von ihr gestartetes ComfyUI mit – auch wenn sie hart beendet wird
+  freigeben, Vorlagen, Protokoll, Bildmodelle als Formular mit Dateiauswahl aus den ComfyUI-Ordnern.
+- Endet die Steuerung, enden LiteLLM, audio.cpp und ein von ihr gestartetes ComfyUI mit – auch wenn sie hart beendet wird
   (Windows-Job-Objekt). Ein laufendes Sprachmodell bleibt an.
 
 ## MCP-Schnittstelle (für KIs)
@@ -214,15 +244,18 @@ Nur im Debug-Build (`target\debug\LlamaControl.exe`):
 - `--bilder <Ordner> [1240x820]` rendert alle Ansichten unsichtbar als Rohbilder, mit `schnellchat` statt der Größe den Schnellchat.
 - `--einrichten llama|modelle|startmodell|litellm|comfy` führt die Schritte der Einrichtung aus; `llama-version <Build>`,
   `litellm-version <Version>` und `selbstupdate <Modell> <Profil>` prüfen Update und Rückweg. `huggingface [Suchtext]`
-  sucht Modelle, `vergleich <Modell>` misst seine Profile.
+  sucht Modelle, `vergleich <Modell> [aufgaben]` misst seine Profile, `aufgaben <Port> [Durchgänge]` gibt einem laufenden Server nur die
+  Aufträge. `vorlagen [Suchtext]` listet die Vorlagen von ComfyUI.
 - `LLAMA_CONTROL_DATEN=<Ordner>` nimmt einen anderen Datenordner, etwa einen leeren für den ersten Start.
 - `LLAMA_TEST_FASSUNG=b13304` installiert genau diese llama.cpp-Fassung statt der neuesten.
 - `LLAMA_TEST_GITHUB=http://127.0.0.1:8765` fragt Releases bei einem nachgebauten GitHub an, `LLAMA_TEST_VERSION=0.1.0` gibt
   eine eigene Version vor und `LLAMA_TEST_VERSTECKT=1` startet nach einem Update ohne Fenster. `LLAMA_TEST_HUGGINGFACE` macht
   dasselbe für die Modellsuche.
-- `LLAMA_ATTRAPPE=1` startet statt llama-server einen Ersatz (`src\attrappe.rs`); so laufen Laden, Wechseln und Entladen mit
-  echten Prozessen.
-- `LLAMA_TEST_SPEICHER=22500,24576,21000,32700` gibt GPU und RAM vor (je frei und gesamt, MiB), damit Pläne vergleichbar sind.
+- `LLAMA_ATTRAPPE=1` startet statt llama-server und audio.cpp einen Ersatz (`src\attrappe.rs`); so laufen Laden, Wechseln und Entladen
+  mit echten Prozessen. `LLAMA_TEST_TON=5` lässt den Ersatz für audio.cpp fünf Sekunden rechnen,
+  `LLAMA_TEST_ABSTURZ=<Paket>` nach dem Laden dieses Pakets abstürzen.
+- `LLAMA_TEST_SPEICHER=22500,24576,21000,32700` gibt GPU und RAM vor (je frei und gesamt, MiB), damit Pläne vergleichbar sind. Ein
+  fünfter Wert sagt, wie viel Windows noch zusagen kann.
 
 ## Dateien
 
@@ -238,10 +271,11 @@ rund 70 KB bis zum Programmende.
 | `main`, `befehlszeile` | Start, nur eine Instanz; Aufrufe ohne Fenster (`--plan`, `--mcp` …) |
 | `kern` | llama-server starten, stoppen, wechseln, beobachten; nach einer Ruhezeit entladen |
 | `weiche`, `anpassung` | OpenAI-kompatibler Eingang 8098, wechselt zwischen Sprachmodell und Bild; macht Anfragen für das Modell passend |
+| `platz` | wer die Grafikkarte bekommt: Sprachmodell, ComfyUI oder audio.cpp |
 | `api`, `mcp` | Steuer-API 8099; MCP-Server (stdio) |
 | `huggingface`, `modelldownload` | Modelle suchen und vor dem Laden abschätzen; große Dateien laden und nach Abbrüchen fortsetzen |
 | `startmodelle` | zwei kleine Modelle zum Loslegen |
-| `vergleich` | Profile eines Modells nacheinander messen |
+| `vergleich`, `aufgaben\` | Profile eines Modells nacheinander messen; Aufträge mit Werkzeugen und die erfundene `welt` dafür |
 | `schnellchat`, `gespraech` | Tastenkombination und Chatfenster; Gespräch mit dem Modell |
 | `protokoll`, `waechter` | Meldungen im Fenster und in der Datei; Standby und eigener Speicher |
 | `arbeitsordner` | MCP-Server für den Chat: Werkzeuge des Agent-Modus mit fester Ordnergrenze |
@@ -250,8 +284,9 @@ rund 70 KB bis zum Programmende.
 | `tray`, `fenster` | Symbol im Infobereich; Griff, mit dem andere Threads das Fenster zeigen oder wecken |
 | `llamacpp` | llama.cpp installieren und aktualisieren |
 | `selbstupdate` | neues Release von Llama Control laden, die exe tauschen, neu starten |
-| `litellm\` | `mod` Dienst und Schlüssel, `anbieter` Cloud-Modelle und Namen, `konfiguration` config.yaml, `installation` Python, Version, Update |
-| `comfy\` | `mod` Bildmodelle und Startoptionen, `dienst` Start und Ende, `familie` Bildmodelle erkennen, `rechnen` Bilder, `installation` Version, Update |
+| `litellm\` | `mod` Dienst und Schlüssel, `anbieter` Cloud-Modelle und Namen, `konfiguration` config.yaml, `bedarf` erst bei Bedarf starten, `installation` Python, Version, Update |
+| `comfy\` | `mod` Bildmodelle und Startoptionen, `dienst` Start und Ende, `familie` Bildmodelle erkennen, `rechnen` Bilder, `vorlagen` fertige Workflows, `installation` Version, Update |
+| `audio\` | `dienst` Start und Ende, `modelle` was auf dem PC liegt, `bedienung` Laden, Entladen und Anhören, `tor` Eingang für Browser und Programme, `umweg` Downloads, `installation` Version, Update |
 | `nutzung` | Verbrauch je Tag und Modell |
 
 **Vom Modell zum Startbefehl:** `gguf` liest den Kopf der Datei, `analyse` macht daraus Gewichte, Kontextbedarf, Engram und
@@ -263,14 +298,14 @@ Fähigkeiten, `plan` rechnet mit Profil und Messwerten den Speicherplan, `startb
 
 **Oberfläche (`ui\`, egui):** `mod` Stand des Fensters, `rahmen` Kopf und Fuß, `liste` Modelle links, `modell` ein Modell,
 `vergleich` seine Profile, `bibliothek` und `suche` neue Modelle, `einrichtung` erster Start, `einstellungen`, `anschluss`, `selbst`
-und `llamacpp` der Reiter „Einstellungen“, `dienste\` LiteLLM und ComfyUI (je Unterreiter eine Datei, `entwuerfe` hält
+und `llamacpp` der Reiter „Einstellungen“, `dienste\` LiteLLM, ComfyUI und audio.cpp (je Unterreiter eine Datei, `entwuerfe` hält
 Ungespeichertes), `dialoge` Rückfragen. `schnellchat` ist ein eigenes Fenster in einem eigenen Prozess (`LlamaControl.exe --schnellchat`),
 `formatiert` zeichnet darin die Antworten. Darunter `stil` (Farben, Schriften; die Kontraste prüft ein
 Test), `elemente` (Bausteine), `hilfe` (Erklärungen) und `ordner` (Ordner auswählen).
 
 **Helfer:** `prozess` Dienste unsichtbar starten, an die Steuerung binden und protokollieren; `pakete` GitHub-Releases laden,
 prüfen, entpacken; `vorgang` Arbeit im Hintergrund mit Fortschritt; `netz` HTTP; `system` Windows; `speicher` RAM und GPU;
-`argumente`, `felder`, `kodierung`, `threads`, `zeit`.
+`grafikkarte` Temperatur und Leistung; `argumente`, `felder`, `kodierung`, `threads`, `zeit`.
 
 ## Veröffentlichen
 

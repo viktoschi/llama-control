@@ -1,6 +1,6 @@
 //! modelle.json: die Liste der Sprachmodelle, und die Suche nach neuen GGUF-Dateien.
 
-use super::{Parameter, daten_pfad, json_laden, json_speichern, modell_ordner};
+use super::{Parameter, audio_modelle, daten_pfad, json_laden, json_speichern, modell_ordner};
 use crate::analyse::Analyse;
 use crate::gguf::Gguf;
 use crate::system;
@@ -123,10 +123,14 @@ pub fn bibliothek_durchsuchen(bekannt: &[Modell]) -> Vec<PathBuf> {
     let bekannte: Vec<String> = bekannt.iter().map(|m| m.datei.to_lowercase()).collect();
     // von einem geteilten Modell zaehlt nur die erste Datei
     let folgeteil = regex::Regex::new(r"-0000[2-9]-of-\d{5}\.gguf$").unwrap();
-    let mut gefunden = system::dateien_unter(&modell_ordner());
+    let ordner = modell_ordner();
+    // was dort fuer audio.cpp und andere Tonprogramme liegt, chattet nicht
+    let ton = Some(audio_modelle()).filter(|t| *t != ordner && t.starts_with(&ordner));
+    let mut gefunden = system::dateien_unter(&ordner);
     gefunden.retain(|p| {
         let name = system::name_klein(p);
         name.ends_with(".gguf")
+            && !ton.as_ref().is_some_and(|t| p.starts_with(t))
             && !name.contains("mmproj")
             && !name.contains("engram")
             && !folgeteil.is_match(&name)

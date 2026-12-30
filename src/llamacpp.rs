@@ -3,11 +3,11 @@
 
 use crate::konfig::llama_ordner;
 use crate::pakete::{self, Paket, Release};
-use crate::vorgang::Vorgang;
 use crate::{felder, system};
 use std::path::{Path, PathBuf};
 
 const PROJEKT: &str = "ggml-org/llama.cpp";
+const SERVER: &str = "llama-server.exe";
 
 /// Ein Release mit den Paketen, die dieser PC braucht
 #[derive(Debug, Clone, Default)]
@@ -25,7 +25,7 @@ impl Fassung {
     /// None, wenn es kein Release von llama.cpp ist oder nichts Passendes enthaelt
     fn aus(r: Release) -> Option<Fassung> {
         let build: u32 = r.tag.strip_prefix('b')?.parse().ok()?;
-        let (pakete, variante) = pakete_waehlen(&r, build, system::cuda_version(), cuda_laufzeit(&llama_ordner()))?;
+        let (pakete, variante) = pakete_waehlen(&r, build, system::cuda_version(), pakete::cuda_laufzeit(&llama_ordner()))?;
         Some(Fassung { build, datum: r.datum, seite: r.seite, pakete, variante })
     }
 
@@ -43,11 +43,11 @@ pub fn server_finden() -> Option<PathBuf> {
         return std::env::current_exe().ok();
     }
     let ordner = llama_ordner();
-    let direkt = ordner.join("llama-server.exe");
+    let direkt = ordner.join(SERVER);
     if direkt.exists() {
         return Some(direkt);
     }
-    let server = system::dateien_unter(&ordner).into_iter().filter(|p| system::name_klein(p) == "llama-server.exe");
+    let server = system::dateien_unter(&ordner).into_iter().filter(|p| system::name_klein(p) == SERVER);
     server.max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
@@ -58,7 +58,7 @@ pub fn installierter_build() -> Option<u32> {
     let re = regex::Regex::new(r"build\s+(\d+)").ok()?;
     let build = re.captures(&String::from_utf8_lossy(&text)).and_then(|c| c[1].parse().ok());
     // aeltere Fassungen nennen ihn nicht, dann der Name des Archivs daneben
-    build.or_else(|| hoechste_nummer(&llama_ordner(), r"(?i)llama-b(\d+)-bin-win"))
+    build.or_else(|| pakete::hoechste_nummer(&llama_ordner(), r"(?i)llama-b(\d+)-bin-win"))
 }
 
 /// Kennt das installierte llama.cpp diese Bauart eines Modells? None = laesst sich nicht feststellen
@@ -85,17 +85,6 @@ fn nennt(bibliothek: &[u8], immer: &str, name: &str) -> Option<bool> {
     enthaelt(immer).then(|| enthaelt(name))
 }
 
-/// Hauptversion der CUDA-Laufzeit (cudart64_13.dll) in diesem Ordner
-fn cuda_laufzeit(ordner: &Path) -> Option<u32> {
-    hoechste_nummer(ordner, r"(?i)^cudart64_(\d+)\.dll$")
-}
-
-/// Groesste Zahl, die das Muster in den Dateinamen eines Ordners findet
-fn hoechste_nummer(ordner: &Path, muster: &str) -> Option<u32> {
-    let re = regex::Regex::new(muster).ok()?;
-    system::dateien_in(ordner).filter_map(|p| re.captures(p.file_name()?.to_str()?)?[1].parse().ok()).max()
-}
-
 // ---------------------------------------------------------------- Neueste Fassung
 
 /// Neuestes Release, das fuer diesen PC ein Paket hat
@@ -118,13 +107,9 @@ pub fn fassung(build: u32) -> Result<Fassung, String> {
 }
 
 /// Pakete fuer diesen Rechner: CUDA in der hoechsten Fassung, die der Treiber kann, sonst Vulkan.
-/// Innerhalb einer Hauptversion laufen neuere CUDA-Fassungen auch mit etwas aelteren Treibern.
 fn pakete_waehlen(r: &Release, build: u32, treiber: Option<u32>, laufzeit: Option<u32>) -> Option<(Vec<Paket>, String)> {
-    let re = regex::Regex::new(&format!(r"^llama-b{build}-bin-win-cuda-(\d+)\.(\d+)-x64\.zip$")).ok()?;
-    let versionen = r.pakete.iter().filter_map(|p| re.captures(&p.name)).filter_map(|c| Some((c[1].parse().ok()?, c[2].parse().ok()?)));
-    // Antwortet NVML gerade nicht, zaehlt die vorhandene Laufzeit: nie still auf Vulkan wechseln
-    let grenze = treiber.or(laufzeit).unwrap_or(0);
-    let Some((haupt, neben)) = versionen.filter(|(haupt, _): &(u32, u32)| *haupt <= grenze).max() else {
+    let muster = format!(r"^llama-b{build}-bin-win-cuda-(\d+)\.(\d+)-x64\.zip$");
+    let Some((haupt, neben)) = pakete::cuda_fassung(r, &muster, treiber, laufzeit) else {
         return Some((vec![r.paket(&format!("llama-b{build}-bin-win-vulkan-x64.zip"))?.clone()], "Vulkan".into()));
     };
     let mut pakete = vec![r.paket(&format!("llama-b{build}-bin-win-cuda-{haupt}.{neben}-x64.zip"))?.clone()];
@@ -178,33 +163,9 @@ pub fn pruefen_text() -> String {
 
 // ---------------------------------------------------------------- Installation
 
-/// Alle Pakete der Fassung laden; gibt die Pfade in derselben Reihenfolge zurueck
-pub fn herunterladen(f: &Fassung, v: &Vorgang) -> Result<Vec<PathBuf>, String> {
-    let laden = |p: &Paket| {
-        v.schritt(format!("{} wird geladen …", p.name));
-        pakete::holen(p, v)
-    };
-    f.pakete.iter().map(laden).collect()
-}
-
 /// Entpackt die Pakete in den llama.cpp-Ordner; die alte exe bleibt als .alt und kommt nach einem Fehler zurueck
 pub fn installieren(pakete: &[PathBuf]) -> Result<(), String> {
-    installieren_nach(pakete, &llama_ordner())
-}
-
-fn installieren_nach(pakete: &[PathBuf], ziel: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(ziel).map_err(|e| format!("{}: {e}", ziel.display()))?;
-    let server = ziel.join("llama-server.exe");
-    let alt = ziel.join("llama-server.exe.alt");
-    let gesichert = server.exists();
-    if gesichert {
-        std::fs::rename(&server, &alt).map_err(|e| format!("llama-server.exe lässt sich nicht ersetzen: {e}"))?;
-    }
-    pakete.iter().try_for_each(|p| pakete::zip_entpacken(p, ziel)).inspect_err(|_| {
-        if gesichert {
-            let _ = std::fs::rename(&alt, &server);
-        }
-    })
+    pakete::einspielen(pakete, &llama_ordner(), SERVER)
 }
 
 // ---------------------------------------------------------------- Alte Archive
@@ -283,13 +244,13 @@ mod tests {
         };
         // Erstinstallation in einen Ordner, den es noch nicht gibt, aus zwei Paketen
         let pakete = [packen("cudart.zip", "cudart64_13.dll", "dll"), packen("llama.zip", "llama-server.exe", "eins")];
-        installieren_nach(&pakete, &ziel).unwrap();
+        pakete::einspielen(&pakete, &ziel, SERVER).unwrap();
         assert_eq!(lesen(&server), "eins");
-        assert_eq!(cuda_laufzeit(&ziel), Some(13));
+        assert_eq!(pakete::cuda_laufzeit(&ziel), Some(13));
         assert!(!ziel.join("llama-server.exe.alt").exists());
 
         let zip = packen("llama2.zip", "llama-server.exe", "zwei");
-        installieren_nach(std::slice::from_ref(&zip), &ziel).unwrap();
+        pakete::einspielen(std::slice::from_ref(&zip), &ziel, SERVER).unwrap();
         assert_eq!(lesen(&server), "zwei");
         assert_eq!(lesen(&ziel.join("llama-server.exe.alt")), "eins");
 
@@ -298,7 +259,7 @@ mod tests {
         let i = bytes.windows(3).position(|b| b == b"exe").unwrap() + 3;
         bytes[i] ^= 0xff;
         std::fs::write(&zip, bytes).unwrap();
-        assert!(installieren_nach(&[zip], &ziel).is_err());
+        assert!(pakete::einspielen(&[zip], &ziel, SERVER).is_err());
         assert_eq!(lesen(&server), "zwei");
         std::fs::remove_dir_all(&ordner).unwrap();
     }

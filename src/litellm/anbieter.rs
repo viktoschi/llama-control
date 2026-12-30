@@ -1,6 +1,7 @@
 //! Cloud-Anbieter (anbieter.json), was sie ueber ihre Modelle melden, und die Namen aller Modelle in LiteLLM.
 
 use super::ordner;
+use crate::audio::Tonmodell;
 use crate::comfy::BildModell;
 use crate::konfig::{self, Modell};
 use crate::{felder, netz, threads};
@@ -110,7 +111,13 @@ fn modelle_lesen(antwort: &Value) -> BTreeMap<String, Angaben> {
 // ---------------------------------------------------------------- Wirksame Angaben
 
 /// Arten, die LiteLLM kennt (model_info.mode) und ihre Anzeige
-pub const ARTEN: &[(&str, &str)] = &[("chat", "Chat"), ("embedding", "Embedding"), ("image_generation", "Bild")];
+pub const ARTEN: &[(&str, &str)] = &[
+    ("chat", "Chat"),
+    ("embedding", "Embedding"),
+    ("image_generation", "Bild"),
+    ("audio_speech", "Stimme"),
+    ("audio_transcription", "Diktat"),
+];
 
 /// Art am Namen erraten, solange niemand sie festgelegt hat
 pub fn art_raten(id: &str) -> &'static str {
@@ -120,6 +127,10 @@ pub fn art_raten(id: &str) -> &'static str {
         "embedding"
     } else if nennt(&["image", "flux", "sdxl", "stable-diffusion", "dall-e", "imagen"]) {
         "image_generation"
+    } else if nennt(&["tts", "text-to-speech"]) {
+        "audio_speech"
+    } else if nennt(&["whisper", "transcribe", "-asr", "speech-to-text"]) {
+        "audio_transcription"
     } else {
         "chat"
     }
@@ -192,6 +203,10 @@ pub fn name_bild(b: &BildModell) -> String {
     oder_vorgabe(Some(&b.litellm_name), format!("bild/{}", kurzname(&b.id)))
 }
 
+pub fn name_ton(m: &Tonmodell) -> String {
+    format!("audio/{}", kurzname(&m.id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +219,7 @@ mod tests {
         assert_eq!(art_raten("nomic-embed-text"), "embedding");
         assert_eq!(art_raten("z-image-turbo"), "image_generation");
         assert_eq!(art_raten("glm-5.2"), "chat");
+        assert_eq!((art_raten("gpt-4o-mini-tts"), art_raten("whisper-large-v3")), ("audio_speech", "audio_transcription"));
         let mut a = Anbieter { name: "Mein Anbieter".into(), ..Default::default() };
         assert_eq!(name_anbieter(&a, "org/Modell_X"), "mein-anbieter/modell-x");
         a.modelle.insert("org/Modell_X".into(), [("litellm_name".to_string(), json!("x"))].into());

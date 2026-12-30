@@ -150,6 +150,9 @@ fn aufrufen(steuerung: &Fernsteuerung, werkzeug: &str, a: &Angaben) -> Result<Va
             }
             status["ram_frei_gib"] = gib(s.ram_frei);
             status["ram_gesamt_gib"] = gib(s.ram_gesamt);
+            // was Windows allen Programmen zusammen noch geben kann; Grafikspeicher zaehlt dabei mit
+            status["zusage_frei_gib"] = gib(s.zusage.frei);
+            status["auslagerung_waechst_noch_um_gib"] = gib(s.zusage.wachstum);
             Ok(status)
         }
         "modelle" => steuerung.holen("/modelle"),

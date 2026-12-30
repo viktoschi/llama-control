@@ -98,7 +98,7 @@ pub fn rechnen(b: &BildEinstellungen, m: &BildModell, a: &Auftrag, z: &Geteilt) 
     let beginn = Instant::now();
     let agent = netz::agent_lokal(Duration::from_secs(60));
     let auftrag = json!({"prompt": arbeitsablauf(m, a), "client_id": "llama-control"});
-    let anfrage = agent.post(&format!("{}/prompt", b.comfy_url)).content_type("application/json");
+    let anfrage = agent.post(&format!("{}/api/prompt", b.comfy_url)).content_type("application/json");
     let antwort = netz::json(anfrage.send(auftrag.to_string())).map_err(|e| format!("ComfyUI: {e}"))?;
     let nummer = felder::text(&antwort, "prompt_id");
     if nummer.is_empty() {
@@ -112,7 +112,7 @@ pub fn rechnen(b: &BildEinstellungen, m: &BildModell, a: &Auftrag, z: &Geteilt) 
         for bild in felder::liste(ausgabe, "images") {
             let teil = |k: &str| url_kodieren(felder::text(bild, k));
             let art = if felder::text(bild, "type").is_empty() { "output".into() } else { teil("type") };
-            let url = format!("{}/view?filename={}&subfolder={}&type={art}", b.comfy_url, teil("filename"), teil("subfolder"));
+            let url = format!("{}/api/view?filename={}&subfolder={}&type={art}", b.comfy_url, teil("filename"), teil("subfolder"));
             let r = agent.get(&url).call().map_err(|e| format!("Bild holen: {e}"))?;
             let bytes = r.into_body().with_config().limit(200 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())?;
             daten.push(json!({"b64_json": base64(&bytes), "revised_prompt": a.prompt}));
@@ -130,7 +130,7 @@ fn ergebnis_abwarten(agent: &ureq::Agent, url: &str, nummer: &str) -> Result<Val
     let beginn = Instant::now();
     while beginn.elapsed() < Duration::from_secs(15 * 60) {
         std::thread::sleep(Duration::from_secs(2));
-        let verlauf = netz::json(agent.get(&format!("{url}/history/{nummer}")).call()).unwrap_or_default();
+        let verlauf = netz::json(agent.get(&format!("{url}/api/history/{nummer}")).call()).unwrap_or_default();
         let Some(eintrag) = verlauf.get(nummer) else { continue };
         let status = &eintrag["status"];
         if felder::text(status, "status_str") != "error" {

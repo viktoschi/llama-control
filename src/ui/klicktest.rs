@@ -51,6 +51,8 @@ fn im_eigenen_prozess() {
     einstellungen(&mut p);
     litellm_formulare(&mut p, &ordner);
     comfy_formulare(&mut p);
+    comfy_vorlagen(&mut p);
+    audio_reiter(&mut p, &ordner);
 }
 
 // ---------------------------------------------------------------- Ablauf
@@ -501,6 +503,82 @@ fn comfy_formulare(p: &mut Probe) {
     p.speichern();
     let neu = einstellungen().bildmodelle.pop().unwrap();
     assert_eq!((neu.id.as_str(), neu.art, neu.cfg), ("mein-pony", comfy::Familie::Sdxl, 6.0));
+}
+
+/// Eine Vorlage aussuchen und ihre Modelldateien laden
+fn comfy_vorlagen(p: &mut Probe) {
+    let ordner = konfig::daten_pfad(comfy::ORDNER);
+    let modelle = ordner.join("ComfyUI").join("models");
+    comfy::tests_vorlagen::beispiel(&ordner);
+    p.klick("Vorlagen");
+    p.warten_auf("Kleiner Film");
+    assert!(p.sichtbar("Kleiner Film zum Testen") && !p.sichtbar("Nur in der Cloud") && !p.sichtbar("Kleines Bild"));
+    p.klick("Bild");
+    assert!(p.sichtbar("Kleines Bild") && !p.sichtbar("Kleiner Film"));
+    p.klick("Video");
+    p.klick("Suchen, etwa „Lip-Sync“ oder „Wan“");
+    p.tippen("konto");
+    assert!(p.sichtbar("Film mit Konto") && !p.sichtbar("Kleiner Film"));
+
+    // was ein Konto braucht, laesst sich von hier nicht laden
+    p.klick("Film mit Konto");
+    p.warten_auf("0,0 GB, nur mit Konto");
+    assert!(p.mit_text("Eine Datei gibt es nur mit einem Konto") && !p.sichtbar("Herunterladen · 0,0 GB"));
+    p.klick("Zurück zu den Vorlagen");
+    p.klick("konto");
+    p.taste(Key::End);
+    (0..5).for_each(|_| p.taste(Key::Backspace));
+
+    p.klick("Kleiner Film");
+    p.warten_auf("Herunterladen · 0,0 GB");
+    assert!(p.sichtbar("film.safetensors") && p.sichtbar("text_encoders") && p.sichtbar("Anleitung") && p.sichtbar("In ComfyUI öffnen"));
+    p.klick("Herunterladen · 0,0 GB");
+    p.warten_auf("auf diesem PC");
+    p.warten_bis("alles geladen", |p| !p.sichtbar("fehlt") && !p.sichtbar("Herunterladen · 0,0 GB"));
+    for datei in [r"diffusion_models\film.safetensors", r"text_encoders\worte.safetensors", r"vae\bild.safetensors"] {
+        assert_eq!(std::fs::read(modelle.join(datei)).unwrap(), [3; 3000], "{datei}");
+    }
+    assert!(!konfig::daten_pfad("download_comfy.json").exists());
+    p.klick("Zurück zu den Vorlagen");
+    assert!(p.sichtbar("auf diesem PC"), "in der Liste steht, was fertig ist");
+}
+
+fn audio_reiter(p: &mut Probe, ordner: &Path) {
+    let programm = ordner.join("audio.cpp");
+    p.klick("audio.cpp");
+    assert!(p.sichtbar("nicht installiert") && p.sichtbar("Installieren") && !p.sichtbar("Vorlesen"));
+    // wie nach der Installation, mit zwei Modellen
+    crate::audio::tests::beispiel(&programm);
+    std::fs::write(programm.join("audiocpp_server.exe"), "").unwrap();
+    p.app.dienste.audio_ordner_gewaehlt();
+    p.warten_auf("Chatterbox laden");
+    assert!(["Vorlesen", "Mitschreiben", "Musik"].iter().all(|g| p.sichtbar(g)) && !p.sichtbar("Werkzeuge"), "davon ist keins da");
+    assert!(p.sichtbar("Cohere Transcribe 2.0 Q8_0") && p.sichtbar("Nur Deutsch"));
+    let anzahl = |name: &str| p.finden(name).len();
+    assert_eq!(anzahl("Chatterbox"), anzahl("Pocket TTS Deutsch"), "vorgeschlagen und vorhanden: trotzdem nur einmal");
+    assert!(p.sichtbar("ACE Music V1 Flash herunterladen") && !p.sichtbar("Chatterbox herunterladen"));
+    assert!(p.sichtbar("Meine Stimme laden") && !p.sichtbar("Anhören"), "selbst umgewandelt, noch nicht geladen");
+    p.klick("Meine Stimme laden");
+    p.warten_bis("Fehler in der Zeile", |p| p.mit_text("audio.cpp startet nicht"));
+    p.app.dienste.audio.vorfuehren(Some("pocket_tts_german_q8_0"));
+    p.warten_auf("161 von 292 MB");
+    assert!(p.sichtbar("Download von Pocket TTS Deutsch abbrechen") && !p.sichtbar("Pocket TTS Deutsch herunterladen"));
+    assert!(p.sichtbar("Chatterbox entladen") && p.sichtbar("Anhören") && p.sichtbar("Vera"), "die eigene Stimme zuerst");
+    p.klick("Vera");
+    p.klick("Beispiel 3 (Frau)");
+    assert_eq!(konfig::einstellungen_laden().stimmen["chatterbox_q8_0"], "demo_3_woman");
+    assert!(p.sichtbar("Beispiel 3 (Frau)") && !p.sichtbar("Vera"));
+    assert!(p.sichtbar("Im Browser öffnen") && !p.sichtbar("Rechnet mit"), "die Einrichtung ist zugeklappt");
+    p.klick("Einrichtung");
+    p.klick("Prozessor");
+    assert!(konfig::einstellungen_laden().audio_cpu);
+    p.klick("Grafikkarte");
+    assert!(!konfig::einstellungen_laden().audio_cpu);
+    p.klick("Protokoll");
+    p.klick("LiteLLM");
+    p.klick("Übersicht");
+    p.klick("Modelle");
+    assert!(p.sichtbar("audio/chatterbox-q8-0") && p.sichtbar("audio/cohere-transcribe-2-q8-0"));
 }
 
 // ---------------------------------------------------------------- Bedienung

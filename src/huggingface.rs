@@ -5,7 +5,7 @@
 
 use crate::analyse::{Analyse, EngramFassung, Gewichte};
 use crate::gguf::Gguf;
-use crate::kodierung::url_kodieren;
+use crate::kodierung::{url_dekodieren, url_kodieren};
 use crate::modelldownload::Auftrag;
 use crate::pakete::{self, Paket};
 use crate::plan::Eignung;
@@ -21,7 +21,7 @@ use ureq::Body;
 use ureq::http::Response;
 
 /// Zum Testen (Debug-Builds) laesst sich mit LLAMA_TEST_HUGGINGFACE ein nachgebautes Hugging Face angeben
-fn adresse() -> String {
+pub fn adresse() -> String {
     #[cfg(debug_assertions)]
     if let Ok(adresse) = std::env::var("LLAMA_TEST_HUGGINGFACE") {
         return adresse;
@@ -164,7 +164,7 @@ pub struct Datei {
 }
 
 impl Datei {
-    /// Nur GGUF-Dateien mit Pruefsumme und einem Namen, der sich gefahrlos anlegen laesst
+    /// Nur Dateien mit Pruefsumme
     fn lesen(v: &Value) -> Option<Datei> {
         let lfs = v.get("lfs")?;
         let d = Datei {
@@ -172,7 +172,7 @@ impl Datei {
             groesse: felder::zahl(lfs, "size").or(felder::zahl(v, "size"))?,
             sha256: felder::text(lfs, "sha256").into(),
         };
-        (d.sha256.len() == 64 && dateiname_gueltig(d.name())).then_some(d)
+        (d.sha256.len() == 64).then_some(d)
     }
 
     pub fn name(&self) -> &str {
@@ -185,9 +185,29 @@ impl Datei {
 }
 
 /// Die Namen kommen aus dem Netz: keiner darf aus dem Ordner hinausfuehren
-fn dateiname_gueltig(name: &str) -> bool {
+pub fn dateiname_gefahrlos(name: &str) -> bool {
     let verboten = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
-    name.to_lowercase().ends_with(".gguf") && !name.starts_with('.') && !name.contains(verboten) && name.len() < 200
+    !name.is_empty() && !name.starts_with('.') && !name.contains(verboten) && name.len() < 200
+}
+
+fn ist_gguf(name: &str) -> bool {
+    name.to_lowercase().ends_with(".gguf") && dateiname_gefahrlos(name)
+}
+
+/// Dateien eines Projekts, von denen Hugging Face Groesse und Pruefsumme nennt
+fn dateien(v: &Value) -> impl Iterator<Item = Datei> {
+    felder::liste(v, "siblings").iter().filter_map(Datei::lesen)
+}
+
+fn lizenz(v: &Value) -> String {
+    let marken = felder::liste(v, "tags").iter().filter_map(Value::as_str);
+    marken.filter_map(|m| m.strip_prefix("license:")).next().unwrap_or_default().into()
+}
+
+/// Genau dieser Stand, damit Groesse und Pruefsumme stimmen, auch wenn sich das Projekt aendert
+fn datei_adresse(adresse: &str, id: &str, stand: &str, pfad: &str) -> String {
+    let pfad: Vec<String> = pfad.split('/').map(url_kodieren).collect();
+    format!("{adresse}/{id}/resolve/{stand}/{}", pfad.join("/"))
 }
 
 impl Fassung {
@@ -230,7 +250,7 @@ impl Projekt {
                 "Dieses Modell gibt es nur mit einem Konto bei Hugging Face. Lade es dort herunter und leg es in den Modellordner.".into(),
             );
         }
-        let mut dateien: Vec<Datei> = felder::liste(v, "siblings").iter().filter_map(Datei::lesen).collect();
+        let mut dateien: Vec<Datei> = dateien(v).filter(|d| ist_gguf(d.name())).collect();
         let mut bildteile: Vec<Datei> = dateien.extract_if(.., |d| d.name().to_lowercase().contains("mmproj")).collect();
         dateien.retain(|d| !beiwerk(&d.pfad));
         // Den Unterschied merkt niemand, F16 ist aber halb so gross wie F32
@@ -239,11 +259,10 @@ impl Projekt {
             ["-f16", "bf16", "q8"].iter().position(|art| name.contains(art)).unwrap_or(9)
         };
         bildteile.sort_by_key(|d| (rang(d), d.groesse));
-        let marken = felder::liste(v, "tags").iter().filter_map(Value::as_str);
         Ok(Projekt {
             id: id.into(),
             stand: stand.into(),
-            lizenz: marken.filter_map(|m| m.strip_prefix("license:")).next().unwrap_or_default().into(),
+            lizenz: lizenz(v),
             fassungen: zusammenstellen(dateien),
             bildteil: bildteile.into_iter().next(),
             llama_zu_alt: false,
@@ -259,8 +278,7 @@ impl Projekt {
     }
 
     fn url(&self, adresse: &str, d: &Datei) -> String {
-        let pfad: Vec<String> = d.pfad.split('/').map(url_kodieren).collect();
-        format!("{adresse}/{}/resolve/{}/{}", self.id, self.stand, pfad.join("/"))
+        datei_adresse(adresse, &self.id, &self.stand, &d.pfad)
     }
 
     /// Fassung, deren Kopf gelesen wird: die kleinste, die noch ordentlich antwortet. Bei ihr kommt es am ehesten darauf
@@ -398,6 +416,53 @@ pub fn empfohlen(fassungen: &[Fassung], eignung: &[(Eignung, bool)], mit_grafikk
         .or_else(|| alle.clone().rfind(gpu))
         .or_else(|| kleinste(Eignung::Geteilt))
         .or_else(|| if mit_grafikkarte { None } else { kleinste(Eignung::Cpu) })
+}
+
+// ---------------------------------------------------------------- Einzelne Dateien
+
+/// Was zum Laden einer Datei noetig ist, deren Adresse schon bekannt ist
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fundstelle {
+    pub lizenz: String,
+    /// nur mit Konto und nach Zustimmung zu Bedingungen
+    pub gesperrt: bool,
+    pub url: String,
+    pub groesse: u64,
+    pub sha256: String,
+}
+
+/// Schlaegt Dateien nach; ihre Adressen haben die Form „https://huggingface.co/anbieter/name/resolve/main/ordner/datei“.
+/// Jedes Projekt wird nur einmal gefragt.
+pub fn nachschlagen(adressen: &[String]) -> Result<HashMap<String, Fundstelle>, String> {
+    let adresse = adresse();
+    let mut projekte: HashMap<String, Value> = HashMap::new();
+    let mut gefunden = HashMap::new();
+    for url in adressen {
+        let (id, stand, pfad) = zerlegen(url).ok_or_else(|| format!("Diese Adresse führt nicht zu Hugging Face: {url}"))?;
+        let frage = format!("{adresse}/api/models/{id}/revision/{stand}?blobs=true");
+        if !projekte.contains_key(&frage) {
+            projekte.insert(frage.clone(), fragen(&frage)?);
+        }
+        let v = &projekte[&frage];
+        let d = dateien(v).find(|d| d.pfad == pfad).ok_or_else(|| format!("{pfad} gibt es bei {id} nicht mehr."))?;
+        let url_genau = datei_adresse(&adresse, id, felder::text(v, "sha"), &d.pfad);
+        let f = Fundstelle { lizenz: lizenz(v), gesperrt: gesperrt(v), url: url_genau, groesse: d.groesse, sha256: d.sha256 };
+        gefunden.insert(url.clone(), f);
+    }
+    Ok(gefunden)
+}
+
+/// „anbieter/name“, Stand und Pfad der Datei aus ihrer Adresse
+fn zerlegen(url: &str) -> Option<(&str, &str, String)> {
+    let (id, rest) = url.strip_prefix("https://huggingface.co/")?.split('?').next()?.split_once("/resolve/")?;
+    let (stand, pfad) = rest.split_once('/')?;
+    let stand_gut = stand.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    // ein Plus steht in einem Pfad fuer sich selbst
+    (id_gueltig(id) && stand_gut).then(|| (id, stand, url_dekodieren(&pfad.replace('+', "%2B"))))
+}
+
+pub fn projekt_der_adresse(url: &str) -> Option<&str> {
+    zerlegen(url).map(|(id, ..)| id)
 }
 
 // ---------------------------------------------------------------- Netz
@@ -587,11 +652,12 @@ pub mod tests {
 
     /// Ein nachgebautes Hugging Face mit zwei Modellen in einer Fassung (Q4_K_M) und einem Bildteil. Wie beim echten fuehrt
     /// die Adresse einer Datei erst zu einem anderen Server und liefert dort jeden gewuenschten Bereich.
-    /// „Langsam“ braucht fuer den Download ein paar Sekunden.
+    /// „Langsam“ braucht fuer den Download ein paar Sekunden. Dazu die Dateien fuer `comfy::vorlagen::tests::beispiel`.
     pub fn nachgebaut(server: tiny_http::Server) {
         let datei = |pfad: &str| match pfad {
             p if p.contains("mmproj") => vec![7u8; 5000],
             p if p.contains("Langsam") => [beispiel(), vec![0; 2 << 20]].concat(),
+            p if p.contains(".safetensors") => vec![3u8; 3000],
             _ => beispiel(),
         };
         let sibling = |pfad: &str| {
@@ -605,10 +671,16 @@ pub mod tests {
                    "siblings": [sibling(&format!("{name}-Q4_K_M.gguf")), sibling("mmproj-F16.gguf")]})
         };
         let gesperrtes = json!({"id": "test/Nur-mit-Konto-GGUF", "sha": "c0ffee", "gated": "auto"});
+        let fuer_comfy = |name: &str| {
+            let dateien = ["diffusion_models/film", "text_encoders/worte", "vae/bild", "loras/geheim"];
+            let gated = if name == "Konto-ComfyUI" { json!("auto") } else { json!(false) };
+            json!({"id": format!("test/{name}"), "sha": "c0ffee", "gated": gated, "tags": ["license:apache-2.0"],
+                   "siblings": dateien.map(|d| sibling(&format!("{d}.safetensors")))})
+        };
         for anfrage in server.incoming_requests() {
             let url = anfrage.url().to_string();
             let kopf = |name: &'static str| anfrage.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.to_string());
-            if let Some((_, rest)) = url.split_once("-GGUF/resolve/c0ffee/") {
+            if let Some((_, rest)) = url.split_once("/resolve/c0ffee/") {
                 let ort = tiny_http::Header::from_bytes("Location", format!("/cdn/{rest}?xip=1")).unwrap();
                 let _ = anfrage.respond(tiny_http::Response::empty(302).with_header(ort));
             } else if url.starts_with("/cdn/") {
@@ -625,6 +697,8 @@ pub mod tests {
                 } else {
                     let _ = anfrage.respond(tiny_http::Response::from_data(teil).with_status_code(code));
                 }
+            } else if let Some(name) = url.strip_prefix("/api/models/test/").and_then(|u| u.strip_suffix("/revision/main?blobs=true")) {
+                netz::antworten(anfrage, 200, fuer_comfy(name).to_string());
             } else if url == "/api/models/test/Nur-mit-Konto-GGUF?blobs=true" {
                 netz::antworten(anfrage, 200, gesperrtes.to_string());
             } else if let Some(name) = url.strip_prefix("/api/models/test/").and_then(|u| u.strip_suffix("-GGUF?blobs=true")) {
@@ -636,6 +710,26 @@ pub mod tests {
             } else {
                 netz::antworten(anfrage, 401, "{}".into());
             }
+        }
+    }
+
+    #[test]
+    fn adressen_von_dateien() {
+        let url = "https://huggingface.co/Kijai/WanVideo_comfy/resolve/main/Light%20x/a+b.safetensors?download=true";
+        assert_eq!(zerlegen(url), Some(("Kijai/WanVideo_comfy", "main", "Light x/a+b.safetensors".into())));
+        assert_eq!(projekt_der_adresse(url), Some("Kijai/WanVideo_comfy"));
+        for fremd in [
+            "https://example.org/a/b/resolve/main/x.safetensors",
+            "https://huggingface.co/nur-name/resolve/main/x.safetensors",
+            "https://huggingface.co/a/b/blob/main/x.safetensors",
+            "https://huggingface.co/../b/resolve/main/x.safetensors",
+        ] {
+            assert_eq!(zerlegen(fremd), None, "{fremd}");
+        }
+        assert!(nachschlagen(&["https://example.org/x".into()]).unwrap_err().contains("nicht zu Hugging Face"));
+        assert!(nachschlagen(&[]).unwrap().is_empty(), "ohne Dateien wird niemand gefragt");
+        for (name, gefahrlos) in [("a.safetensors", true), ("..", false), (r"..\a.safetensors", false), ("a:b", false), ("", false)] {
+            assert_eq!(dateiname_gefahrlos(name), gefahrlos, "{name}");
         }
     }
 

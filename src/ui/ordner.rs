@@ -20,6 +20,10 @@ pub enum Zweck {
     ComfyUI,
     /// Ordner mit allen Bildmodellen
     ComfyModelle,
+    /// vorhandenes oder kuenftiges audio.cpp
+    AudioCpp,
+    /// Ordner mit den Modellen von audio.cpp
+    AudioModelle,
     /// darin darf der Chat lesen und schreiben
     Arbeitsordner,
 }
@@ -33,6 +37,8 @@ impl Zweck {
             Zweck::ComfyUI => "Ordner mit ComfyUI portable, oder wohin es installiert werden soll",
             Zweck::Arbeitsordner => "Arbeitsordner für den Chat: Darin darf das Modell lesen und schreiben",
             Zweck::ComfyModelle => "Ordner mit den Bildmodellen (darin checkpoints, loras, vae …)",
+            Zweck::AudioCpp => "Ordner für audio.cpp",
+            Zweck::AudioModelle => "Ordner für die Modelle von audio.cpp",
         }
     }
 
@@ -45,6 +51,8 @@ impl Zweck {
             Zweck::ComfyUI => comfy::einstellungen_laden().comfy_ordner.into(),
             Zweck::Arbeitsordner => konfig::arbeitsordner(&konfig::einstellungen_laden()),
             Zweck::ComfyModelle => comfy::einstellungen_laden().modelle_pfad(),
+            Zweck::AudioCpp => konfig::audio_ordner(),
+            Zweck::AudioModelle => konfig::audio_modelle(),
         }
     }
 }
@@ -103,6 +111,13 @@ impl App {
             Zweck::ComfyUI => self.dienste.comfy_ordner_gewaehlt(pfad),
             Zweck::Arbeitsordner => self.einstellen(|e| e.arbeitsordner = text),
             Zweck::ComfyModelle => self.dienste.comfy_modelle_gewaehlt(text),
+            Zweck::AudioCpp | Zweck::AudioModelle => {
+                self.einst = konfig::ordner_setzen(|e| match zweck {
+                    Zweck::AudioCpp => e.audio_ordner = text,
+                    _ => e.audio_modelle = text,
+                });
+                self.dienste.audio_ordner_gewaehlt();
+            }
         }
     }
 }

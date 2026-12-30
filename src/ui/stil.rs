@@ -124,6 +124,11 @@ pub mod symbol {
     pub const INFO: &str = "\u{E946}";
     pub const HILFE: &str = "\u{E897}";
     pub const CHAT: &str = "\u{E8BD}";
+    pub const IM_BROWSER: &str = "\u{E8A7}";
+    pub const LAUTSPRECHER: &str = "\u{E767}";
+    pub const MIKROFON: &str = "\u{E720}";
+    pub const NOTE: &str = "\u{EC4F}";
+    pub const WERKZEUG: &str = "\u{E90F}";
     pub const ZURUECK: &str = "\u{E7A7}";
     pub const SENDEN: &str = "\u{E724}";
     pub const KOPIEREN: &str = "\u{E8C8}";

@@ -1,8 +1,8 @@
-//! Erster Start: llama.cpp, Modelle, LiteLLM und ComfyUI in vier Schritten.
+//! Erster Start: llama.cpp, Modelle, LiteLLM, ComfyUI und audio.cpp in fuenf Schritten.
 
 use super::elemente::*;
 use super::{Ansicht, App};
-use crate::{comfy, litellm, llamacpp};
+use crate::{audio, comfy, litellm, llamacpp};
 use eframe::egui;
 
 impl App {
@@ -10,7 +10,7 @@ impl App {
         egui::ScrollArea::vertical().id_salt("einrichtung").auto_shrink([false, false]).show(ui, |ui| {
             ui.heading("Willkommen bei Llama Control");
             ui.label("Damit laufen Sprachmodelle wie ChatGPT auf deinem eigenen PC, ohne Konto und ohne dass etwas ins Internet geht.");
-            hinweis(ui, "Zwei Schritte sind nötig, die beiden anderen kannst du jederzeit später nachholen.");
+            hinweis(ui, "Zwei Schritte sind nötig, die übrigen kannst du jederzeit später nachholen.");
             ui.add_space(8.0);
 
             let llama = self.llamacpp.installiert();
@@ -30,6 +30,8 @@ impl App {
             schritt(ui, "3", litellm::eingerichtet(), "LiteLLM", text, |ui| self.dienste.litellm_einrichten(ui, false));
             let text = "Freiwillig: erzeugt Bilder aus Text. Braucht etwa 14 GB Platz, die Bildmodelle kommen noch dazu.";
             schritt(ui, "4", comfy::eingerichtet(), "ComfyUI", text, |ui| self.dienste.comfy_einrichten(ui, false));
+            let text = "Freiwillig: liest Texte vor, schreibt Gesprochenes mit und macht Musik. Die Modelle dafür suchst du danach aus.";
+            schritt(ui, "5", audio::eingerichtet(), "audio.cpp", text, |ui| self.dienste.audio_einrichten(ui, false));
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {

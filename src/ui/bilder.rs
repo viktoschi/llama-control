@@ -3,14 +3,15 @@
 //! ein Fenster aufgeht. Startet weder Dienste noch Modelle; der gezeigte Betriebszustand ist ein Beispiel.
 //!
 //! Umgebungsvariablen: BILDER_OHNE_HILFE zeigt alles wie nach „Verstanden“, BILDER_FREMD belegt 4,5 GB Grafikspeicher,
-//! BILDER_NUR=24,25 zeichnet nur diese Nummern. Statt der Groesse kann „schnellchat“ stehen: Dann ist es der in seinen
-//! Zustaenden.
+//! BILDER_NUR=24,25 zeichnet nur diese Nummern, BILDER_ZOOM=0.7 zeigt mehr von einer langen Seite. Statt der Groesse kann
+//! „schnellchat“ stehen: Dann ist es der in seinen Zustaenden.
 
 use super::dialoge::Dialog;
 use super::dienste::Dienst;
 use super::schnellchat::{self, Schnellchat};
 use super::{Ansicht, App, Seite, hilfe, stil};
 use crate::gespraech::{Gespraech, Lage, Modellstand, Nachricht, Schritt};
+use crate::grafikkarte::Grafikkarte;
 use crate::kern::{Art, Geteilt, Steuerung, Zustand};
 use crate::protokoll::Zeile;
 use crate::speicher::Speicher;
@@ -35,7 +36,8 @@ struct Motiv {
     /// Mausklick an dieser Stelle
     klick: Option<(f32, f32)>,
     dialog: Option<fn() -> Dialog>,
-    /// „Modelle hinzufügen“; mit einem Namen auch die Suche: „anbieter/name“ oeffnet dieses Modell, sonst die beliebten
+    /// „Modelle hinzufügen“; mit einem Namen auch die Suche: „anbieter/name“ oeffnet dieses Modell, sonst die beliebten.
+    /// Bei ComfyUI die Vorlage, die offen ist, bei audio.cpp das Modell, das gerade kommt; dort ist dann auch eins geladen
     hinzufuegen: Option<&'static str>,
     /// „Profile vergleichen“ mit dem, was in vergleiche.json steht
     vergleich: bool,
@@ -55,6 +57,7 @@ const MOTIV: Motiv = Motiv {
 };
 const LITELLM: Motiv = Motiv { ansicht: Ansicht::Dienst(Dienst::LiteLLM), ..MOTIV };
 const COMFY: Motiv = Motiv { ansicht: Ansicht::Dienst(Dienst::ComfyUI), ..MOTIV };
+const AUDIO: Motiv = Motiv { ansicht: Ansicht::Dienst(Dienst::AudioCpp), ..MOTIV };
 
 const MOTIVE: &[Motiv] = &[
     Motiv { name: "1_modelle", ..MOTIV },
@@ -67,8 +70,16 @@ const MOTIVE: &[Motiv] = &[
     Motiv { name: "15_litellm_verbrauch_hell", nr: 3, dunkel: false, ..LITELLM },
     Motiv { name: "7_litellm_anbieter", nr: 2, ..LITELLM },
     Motiv { name: "9_comfy_uebersicht", ..COMFY },
-    Motiv { name: "10_comfy_bildmodelle", nr: 1, ..COMFY },
-    Motiv { name: "19_comfy_startoptionen", nr: 2, ..COMFY },
+    Motiv { name: "37_comfy_vorlagen", nr: 1, ..COMFY },
+    Motiv { name: "38_comfy_vorlage", nr: 1, hinzufuegen: Some("video_wan2_2_14B_i2v"), ..COMFY },
+    Motiv { name: "39_comfy_vorlage_hell", nr: 1, dunkel: false, hinzufuegen: Some("video_ltx2_5_i2v"), ..COMFY },
+    Motiv { name: "40_comfy_vorlagen_bild", nr: 1, klick: Some((108.0, 222.0)), ..COMFY },
+    Motiv { name: "10_comfy_bildmodelle", nr: 2, ..COMFY },
+    Motiv { name: "19_comfy_startoptionen", nr: 3, ..COMFY },
+    Motiv { name: "29_audio", hinzufuegen: Some(""), ..AUDIO },
+    Motiv { name: "36_audio_hell", dunkel: false, ..AUDIO },
+    Motiv { name: "41_audio_download", hinzufuegen: Some("pocket_tts_german_q8_0"), ..AUDIO },
+    Motiv { name: "42_audio_einrichtung", klick: Some((80.0, 732.0)), ..AUDIO },
     Motiv { name: "12_anderes_modell", nr: 2, laeuft: true, ..MOTIV },
     Motiv { name: "16_startfrage", nr: 3, dialog: Some(|| Dialog::PasstNicht { kontext: 24_576 }), ..MOTIV },
     Motiv { name: "20_neues_profil", dialog: Some(|| Dialog::NeuesProfil("Lange Texte".into())), ..MOTIV },
@@ -117,6 +128,9 @@ pub fn rendern(ordner: &str, groesse: &str) -> eframe::Result {
         z.aendern(|z| *z = beispiel(false));
         let mut app = App::neu(&cc.egui_ctx, z, Steuerung::ohne_kern(), crate::fenster::Fenster::neu().0, wuensche, false);
         app.bilder = Some(lauf);
+        if let Some(zoom) = std::env::var("BILDER_ZOOM").ok().and_then(|z| z.parse().ok()) {
+            cc.egui_ctx.set_zoom_factor(zoom);
+        }
         app
     };
     let optionen = eframe::NativeOptions { viewport: ansicht, ..Default::default() };
@@ -131,14 +145,19 @@ fn beispiel(laeuft: bool) -> Zustand {
         bereit: laeuft,
         port: 8080,
         api_port: 8099,
-        speicher: Speicher { gpu_gesamt: 24_576.0, gpu_belegt, gpu_frei, ram_gesamt: 32_700.0, ram_frei },
+        speicher: Speicher { gpu_gesamt: 24_576.0, gpu_belegt, gpu_frei, ram_gesamt: 32_700.0, ram_frei, ..Default::default() },
         ..Zustand::default()
     };
     if std::env::var_os("BILDER_FREMD").is_some() {
         z.speicher.gpu_belegt += 4_500.0;
         z.speicher.gpu_frei -= 4_500.0;
         z.speicher.ram_frei = 7_800.0;
+        z.speicher.zusage = crate::speicher::Zusage { frei: 20_000.0, wachstum: 3_000.0, volles_laufwerk: Some('C') };
     }
+    z.karte = Some(match laeuft {
+        true => Grafikkarte { grad: 61, watt: Some(287.0), last: 96, gedrosselt: false },
+        false => Grafikkarte { grad: 38, watt: Some(24.0), last: 2, gedrosselt: false },
+    });
     if laeuft {
         z.modell_id = Some("qwen4".into());
         z.modell_name = Some("Qwen4 35B-A3B (IQ4_XS)".into());
@@ -279,7 +298,7 @@ impl App {
         let Some(motiv) = MOTIVE.get(b.motiv) else { std::process::exit(0) };
         let neues = b.bilder == 0;
         // aufgenommen wird erst, wenn Hugging Face geantwortet hat
-        if neues || !self.bibliothek.suche.wartet() {
+        if neues || !(self.bibliothek.suche.wartet() || self.dienste.vorlagen.wartet()) {
             b.bilder = b.bilder.saturating_add(1);
         }
         if b.bilder == 8 {
@@ -302,7 +321,12 @@ impl App {
         self.dialog = m.dialog.map(|d| d());
         self.protokoll_offen = false;
         match m.ansicht {
-            Ansicht::Dienst(d) => self.dienste.reiter_waehlen(d, m.nr),
+            Ansicht::Dienst(d) => {
+                self.dienste.reiter_waehlen(d, m.nr);
+                if let (Dienst::AudioCpp, Some(download)) = (d, m.hinzufuegen) {
+                    self.dienste.audio.vorfuehren(Some(download).filter(|d| !d.is_empty()));
+                }
+            }
             Ansicht::Modelle => {
                 self.gewaehlt = m.nr;
                 self.protokoll_offen = m.nr > 0;
@@ -313,6 +337,8 @@ impl App {
         }
         self.seite = if m.hinzufuegen.is_some() { Seite::Neue } else { Seite::Modell };
         match m.hinzufuegen {
+            name if m.ansicht == COMFY.ansicht => self.dienste.vorlagen.zeigen(name),
+            _ if m.ansicht == AUDIO.ansicht => {}
             Some(id) if id.contains('/') => {
                 let speicher = self.z.lesen().speicher;
                 self.bibliothek.suche.oeffnen(id.into(), speicher.an_gewoehnlichen_tagen());

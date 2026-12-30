@@ -97,7 +97,7 @@ pub struct Fund {
 const UNET: [&str; 2] = ["unet", "diffusion_models"];
 
 /// Ordner, in denen ComfyUI sucht: der Modellordner und die aus extra_model_paths.yaml
-fn wurzeln(b: &BildEinstellungen) -> Vec<PathBuf> {
+pub(super) fn wurzeln(b: &BildEinstellungen) -> Vec<PathBuf> {
     let yaml = Path::new(&b.comfy_ordner).join("ComfyUI").join("extra_model_paths.yaml");
     let yaml = std::fs::read_to_string(yaml).unwrap_or_default();
     let weitere = yaml.lines().filter_map(|z| z.trim().strip_prefix("base_path:"));

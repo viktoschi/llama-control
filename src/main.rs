@@ -9,15 +9,18 @@
 mod anpassung;
 mod api;
 mod arbeitsordner;
+mod audio;
 mod bildwerkzeug;
 mod comfy;
 mod fenster;
+mod grafikkarte;
 mod hilfsmodelle;
 mod kern;
 mod litellm;
 mod llamacpp;
 mod mcp;
 mod nutzung;
+mod platz;
 mod schnellchat;
 mod tray;
 mod ui;
@@ -36,6 +39,7 @@ mod startmodelle;
 mod argumente;
 #[cfg(debug_assertions)]
 mod attrappe;
+mod aufgaben;
 mod befehlszeile;
 mod felder;
 mod gespraech;
@@ -121,7 +125,7 @@ fn erste_instanz() -> bool {
     }
 }
 
-/// API, Weiche und LiteLLM
+/// API, Weiche, audio.cpp und LiteLLM
 fn dienste_starten(z: &Geteilt, kern: &Steuerung, fenster: &Fenster) {
     let port = konfig::modelle_laden().api_port;
     z.aendern(|z| z.api_port = port);
@@ -132,6 +136,9 @@ fn dienste_starten(z: &Geteilt, kern: &Steuerung, fenster: &Fenster) {
     let port = konfig::einstellungen_laden().weiche_port;
     if let Err(e) = weiche::starten(port, z.clone(), kern.clone()) {
         z.log(format!("Weiche: Port {port} belegt ({e})"), Art::Warn);
+    }
+    if let Err(e) = audio::starten(z.clone(), kern.clone()) {
+        z.log(format!("audio.cpp: Port belegt ({e})"), Art::Warn);
     }
     // beim Start und danach alle 6 Stunden: neue Modelle der Anbieter holen; Neustart nur bei Aenderung
     let z = z.clone();

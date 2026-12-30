@@ -2,6 +2,7 @@
 
 use super::Dienste;
 use crate::analyse::faehigkeiten_gguf;
+use crate::audio;
 use crate::konfig::{self, Modell};
 use crate::litellm::{self, Anbieter, Angaben};
 use crate::ui::elemente::*;
@@ -14,7 +15,7 @@ const NAME_BREITE: f32 = 320.0;
 const MODELL_BREITE: f32 = 270.0;
 
 impl Dienste {
-    /// Lokale Modelle, je Anbieter eine Tabelle, Bildmodelle
+    /// Lokale Modelle, je Anbieter eine Tabelle, Bildmodelle, Stimmen und Diktat
     pub(super) fn modelle(&mut self, ui: &mut egui::Ui) {
         hinweis(
             ui,
@@ -42,23 +43,36 @@ impl Dienste {
             });
         }
         let (b, geaendert) = self.entwuerfe.comfy.bearbeiten();
-        if b.bildmodelle.is_empty() {
-            return;
-        }
-        karte(ui, |ui| {
-            titel(ui, "Bildmodelle über ComfyUI");
-            tabelle(ui, "bilder", &["Modell", "Name"], |ui| {
-                for m in &mut b.bildmodelle {
-                    ui.label(&m.name);
-                    if let Some(name) = name_feld(ui, litellm::name_bild(m)) {
-                        m.litellm_name = name;
-                        *geaendert = true;
+        if !b.bildmodelle.is_empty() {
+            karte(ui, |ui| {
+                titel(ui, "Bildmodelle über ComfyUI");
+                tabelle(ui, "bilder", &["Modell", "Name"], |ui| {
+                    for m in &mut b.bildmodelle {
+                        ui.label(&m.name);
+                        if let Some(name) = name_feld(ui, litellm::name_bild(m)) {
+                            m.litellm_name = name;
+                            *geaendert = true;
+                        }
+                        ui.end_row();
                     }
-                    ui.end_row();
-                }
+                });
+                hinweis(ui, "Programme erreichen die Bildmodelle über /v1/images/generations. Nicht jedes zeigt sie in seiner Liste an.");
             });
-            hinweis(ui, "Programme erreichen die Bildmodelle über /v1/images/generations. Nicht jedes zeigt sie in seiner Liste an.");
-        });
+        }
+        let toene = audio::angebotene();
+        if !toene.is_empty() {
+            karte(ui, |ui| {
+                titel(ui, "Stimmen und Diktat über audio.cpp");
+                tabelle(ui, "toene", &["Modell", "Name"], |ui| {
+                    for m in &toene {
+                        ui.label(&m.name);
+                        ui.label(fest(litellm::name_ton(m)));
+                        ui.end_row();
+                    }
+                });
+                hinweis(ui, "Programme erreichen sie über /v1/audio/speech und /v1/audio/transcriptions.");
+            });
+        }
     }
 }
 

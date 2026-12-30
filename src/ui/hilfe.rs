@@ -21,6 +21,11 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
         "Zum Chatten zählt vor allem „Schreibt“: Ab etwa 10 Token/s kommt der Text schneller, als man ihn liest.",
     ),
     (
+        "Aufgaben",
+        "Das Modell bekommt zwölf Aufträge und Werkzeuge dafür: Termine planen, Dateien nach Regeln sortieren, eine Lieferung prüfen und anderes. Dateien, Kalender und Kontakte gibt es nur für diese Prüfung, von deinen wird nichts gelesen oder geändert. Es zählt, was am Ende dasteht.",
+        "Ein oder zwei Aufgaben Unterschied sind Zufall. Miss mehrmals, die Durchgänge werden zusammengezählt.",
+    ),
+    (
         "Schnellchat",
         "Öffnet aus jedem Programm heraus ein kleines Chatfenster. Es antwortet das geladene Modell, sonst wird das zuletzt benutzte geladen. Enter schickt die Frage ab, Umschalt + Enter beginnt eine neue Zeile, Esc schließt das Fenster. Nach zehn Minuten Pause ist das Gespräch vergessen.",
         "Einschalten, wenn du oft kurze Fragen hast. In Vollbild-Programmen bleibt die Tastenkombination frei.",
@@ -127,7 +132,7 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
     ("Seed", "Startwert für den Zufall. Mit demselben Wert kommt auf dieselbe Frage möglichst dieselbe Antwort.", "-1 für jedes Mal neu."),
     (
         "Prompt-Cache MiB",
-        "Merkt sich frühere Unterhaltungen im Arbeitsspeicher, damit sie nicht neu gelesen werden müssen.",
+        "Merkt sich frühere Unterhaltungen im Arbeitsspeicher, damit sie nicht neu gelesen werden müssen. Danach richtet sich auch, wie viele Zwischenstände das laufende Gespräch bekommt (4 bis 32).",
         "2048. Bei wenig Arbeitsspeicher weniger.",
     ),
     ("Flash-Attention", "Ein schnelleres Rechenverfahren, das auch Speicher spart.", "An."),
@@ -176,8 +181,8 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
         "30 Minuten.",
     ),
     (
-        "ComfyUI entladen nach",
-        "So lange nach dem letzten Bild behält ComfyUI sein Modell auf der Grafikkarte, auch wenn du das Bild im Browser gerechnet hast. ComfyUI selbst läuft danach weiter, nur das nächste Bild dauert etwas länger. Startest du ein Textmodell, macht ComfyUI in jedem Fall vorher Platz.",
+        "Bild und Ton entladen nach",
+        "So lange nach dem letzten Bild oder Ton behalten ComfyUI und audio.cpp ihr Modell auf der Grafikkarte, auch wenn du im Browser damit gearbeitet hast. Die Programme selbst laufen danach weiter, nur der nächste Auftrag dauert etwas länger. Startest du ein Textmodell, machen sie in jedem Fall vorher Platz.",
         "30 Minuten; kürzer, wenn auch andere Programme die Grafikkarte brauchen.",
     ),
     (
@@ -274,6 +279,17 @@ const BEGRIFFE: &[(&str, &str, &str)] = &[
         "Hier stehen alle Startbefehle im Klartext, auch die von den Schaltern oben. Pfade mit Leerzeichen gehören in Anführungszeichen.",
         "Nur ändern, wenn eine Anleitung das verlangt.",
     ),
+    // ---- audio.cpp
+    (
+        "Rechnet mit",
+        "Auf der Grafikkarte geht alles am schnellsten. Kleine Stimmen sprechen auch auf dem Prozessor schneller, als man zuhört, dann bleibt die Grafikkarte frei für das Sprachmodell. Musik dauert dort sehr lange.",
+        "Grafikkarte.",
+    ),
+    (
+        "Stimme",
+        "Mit dieser Stimme liest das Modell vor, wenn ein Programm keine nennt. „Anhören“ spielt dir einen Satz damit vor.",
+        "Ein paar anhören und die nehmen, die dir gefällt.",
+    ),
 ];
 
 /// Einfuehrung eines Reiters
@@ -314,12 +330,24 @@ pub const EINFUEHRUNGEN: &[(&str, Einfuehrung)] = &[
     (
         "ComfyUI",
         Einfuehrung {
-            titel: "ComfyUI erzeugt Bilder aus Text",
+            titel: "ComfyUI erzeugt Bilder und Videos",
             text: "Sprachmodell und Bildmodell passen selten zusammen in die Grafikkarte. Llama Control wechselt deshalb von selbst: Das Sprachmodell geht raus, das Bild wird gerechnet, danach ist wieder Platz.",
             schritte: &[
-                "ComfyUI installieren, starten und „Im Browser öffnen“ anklicken.",
-                "Ein Bildmodell herunterladen, zum Beispiel über die Vorlagen in ComfyUI. Es zeigt dort an, welche Dateien fehlen und wohin sie gehören.",
-                "Im Browser wählst du das Modell in ComfyUI selbst. Für Bilder im Chat und in anderen Programmen trägst du es unter „Bildmodelle“ ein.",
+                "Unter „Vorlagen“ etwas aussuchen, zum Beispiel „Bild zu Video“, und die Modelle dazu herunterladen.",
+                "„In ComfyUI öffnen“ anklicken, im Browser Text oder Bild eintragen und auf „Run“ klicken.",
+                "Für Bilder im Chat und in anderen Programmen trägst du ein Bildmodell unter „Bildmodelle“ ein.",
+            ],
+        },
+    ),
+    (
+        "audio.cpp",
+        Einfuehrung {
+            titel: "audio.cpp spricht, schreibt mit und macht Musik",
+            text: "Auch das läuft ganz auf deinem PC. Passen Sprachmodell und Ton nicht zusammen auf die Grafikkarte, wechselt Llama Control von selbst.",
+            schritte: &[
+                "Bei einem Modell auf „Herunterladen“ klicken, danach auf „Laden“. Bei Stimmen kannst du sie gleich hier anhören.",
+                "„Im Browser öffnen“ anklicken. Dort wählst du das Modell und gibst einen Text ein oder lädst eine Aufnahme hoch.",
+                "Zum Nachmachen von Stimmen nur deine eigene nehmen oder die von Leuten, die einverstanden sind.",
             ],
         },
     ),
@@ -365,11 +393,13 @@ pub fn info(ui: &mut egui::Ui, name: &str) -> Option<egui::Response> {
     Some(if offen { r } else { r.on_hover_ui(inhalt) })
 }
 
-/// Einfuehrung als Karte; true, wenn „Verstanden“ geklickt wurde
+/// Einfuehrung auf eigener Flaeche ueber der Ansicht; true, wenn „Verstanden“ geklickt wurde
 pub fn einfuehrung(ui: &mut egui::Ui, reiter: &str) -> bool {
     let Some((_, e)) = EINFUEHRUNGEN.iter().find(|e| e.0 == reiter) else { return false };
-    karte(ui, |ui| {
-        let mut gelesen = false;
+    let mut gelesen = false;
+    let flaeche = egui::Frame::new().fill(farben(ui).karte).corner_radius(10).inner_margin(egui::Margin::symmetric(20, 16));
+    flaeche.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             info_symbol(ui, 18.0);
             titel_einfach(ui, e.titel);
@@ -383,8 +413,9 @@ pub fn einfuehrung(ui: &mut egui::Ui, reiter: &str) -> bool {
                 ui.add(egui::Label::new(*s).wrap());
             });
         }
-        gelesen
-    })
+    });
+    ui.add_space(8.0);
+    gelesen
 }
 
 #[cfg(test)]

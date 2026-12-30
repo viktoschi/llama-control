@@ -46,7 +46,7 @@ use crate::konfig::{self, Einstellungen, Modell, ModellDatei, Profil};
 use crate::plan::{self, Messung, Plan};
 use crate::vergleich::Vergleich;
 use crate::vorgang::Ergebnis;
-use crate::{analyse, comfy, hilfsmodelle, litellm, threads, tray};
+use crate::{analyse, audio, comfy, hilfsmodelle, litellm, threads, tray};
 use eframe::egui;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
@@ -152,6 +152,7 @@ pub fn oeffnen(z: Geteilt, kern: Steuerung, fenster: Fenster, wuensche: Receiver
         fenster.verbinden(cc.egui_ctx.clone());
         let app = App::neu(&cc.egui_ctx, z, kern, fenster, wuensche, versteckt);
         app.bibliothek.download.wiederaufnehmen();
+        app.dienste.vorlagen.download.wiederaufnehmen();
         app
     };
     eframe::run_native(konfig::NAME, optionen, Box::new(|cc| Ok(Box::new(erzeugen(cc)))))
@@ -182,7 +183,7 @@ impl App {
             einrichtung_offen: daten.modelle.is_empty(),
             llamacpp: LlamaCpp::neu(z.clone(), kern.clone(), ordner.clone()),
             selbst: Selbst::neu(z.clone(), fenster),
-            dienste: Dienste::neu(z.clone(), ordner.clone()),
+            dienste: Dienste::neu(z.clone(), &kern, ordner.clone()),
             vergleich: Vergleichsseite::neu(Vergleich::neu(z.clone(), kern.clone(), konfig::daten_pfad("vergleiche.json"))),
             bibliothek: Bibliothek::neu(z.clone()),
             z,
@@ -391,6 +392,7 @@ impl App {
                 self.beenden = true;
                 litellm::stoppen();
                 comfy::beenden();
+                audio::beenden();
                 hilfsmodelle::alle_beenden();
                 if self.ende.is_none() {
                     // Der Kern beendet seinen llama-server und meldet sich; das Fenster bleibt bis dahin offen
@@ -432,6 +434,10 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.download_abholen();
+        if let Some(text) = self.dienste.vorlagen.download_abholen() {
+            self.dienste.auffrischen();
+            self.melden(text);
+        }
         self.dateien_pruefen();
         // Schliessen heisst: in den Infobereich
         if ctx.input(|i| i.viewport().close_requested()) && !self.beenden {
@@ -483,6 +489,9 @@ impl App {
             Ansicht::Dienst(d) => {
                 self.einfuehrung(ui);
                 self.dienste.zeigen(ui, d, &mut self.einst);
+                if let Some(download) = self.dienste.verwerfen.take() {
+                    self.dialog = Some(Dialog::DownloadVerwerfen(download));
+                }
             }
         });
         self.dialog_zeigen(&ctx);

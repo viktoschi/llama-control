@@ -2,6 +2,7 @@
 
 use super::elemente::*;
 use super::{App, Seite, hilfe};
+use crate::aufgaben::{ALLE, Stand};
 use crate::kern::Zustand;
 use crate::konfig::{self, Modell, Profil};
 use crate::speicher::gb;
@@ -13,11 +14,12 @@ pub struct Vergleichsseite {
     pub vergleich: Vergleich,
     /// Profile des gewaehlten Modells, und ob sie angehakt sind
     profile: Vec<(Profil, bool)>,
+    mit_aufgaben: bool,
 }
 
 impl Vergleichsseite {
     pub fn neu(vergleich: Vergleich) -> Vergleichsseite {
-        Vergleichsseite { vergleich, profile: Vec::new() }
+        Vergleichsseite { vergleich, profile: Vec::new(), mit_aufgaben: false }
     }
 }
 
@@ -47,6 +49,7 @@ impl App {
         egui::ScrollArea::vertical().id_salt("vergleich").auto_shrink([false, false]).show(ui, |ui| {
             karte(ui, |ui| {
                 oeffnen = tabelle(ui, &mut self.vergleich.profile, &ergebnisse);
+                hinweis(ui, "Liest und Schreibt in Token je Sekunde");
                 ui.add_space(8.0);
                 self.messen(ui, &modell, z);
             });
@@ -62,8 +65,8 @@ impl App {
     }
 
     /// Knopf und Hinweise unter der Tabelle; waehrend der Arbeit ihr Stand
-    fn messen(&self, ui: &mut egui::Ui, modell: &Modell, z: &Zustand) {
-        let v = &self.vergleich.vergleich;
+    fn messen(&mut self, ui: &mut egui::Ui, modell: &Modell, z: &Zustand) {
+        let v = self.vergleich.vergleich.clone();
         if !v.vorgang.frei() {
             if let Some(anderes) = self.daten.modelle.iter().find(|m| m.id == v.modell() && m.id != modell.id) {
                 hinweis(ui, format!("Gerade geht es um {}.", anderes.anzeige()));
@@ -75,13 +78,20 @@ impl App {
             }
             return;
         }
+        let mit_aufgaben = &mut self.vergleich.mit_aufgaben;
+        ui.horizontal(|ui| {
+            schalter(ui, mit_aufgaben, "Auch Aufgaben lösen lassen");
+            hilfe::info(ui, "Aufgaben");
+        });
+        let mit_aufgaben = *mit_aufgaben;
         let gewaehlt: Vec<Profil> = self.vergleich.profile.iter().filter(|(_, an)| *an).map(|(p, _)| p.clone()).collect();
         let text = if gewaehlt.len() == 1 { "1 Profil messen".into() } else { format!("{} Profile messen", gewaehlt.len()) };
         if hauptknopf(ui, !gewaehlt.is_empty(), symbol::START, &text).clicked() {
-            v.starten(modell, gewaehlt);
+            v.starten(modell, gewaehlt, mit_aufgaben);
         }
         vorgang_zeile(ui, &v.vorgang);
-        let mut text = "Dauert je Profil etwa eine Minute. Andere Programme warten solange auf ihre Antwort.".to_string();
+        let dauer = if mit_aufgaben { "zwei bis zehn Minuten" } else { "eine Minute" };
+        let mut text = format!("Dauert je Profil etwa {dauer}. Andere Programme warten solange auf ihre Antwort.");
         if z.laeuft {
             text += " Das geladene Modell macht dafür Platz und wird danach wieder geladen.";
         }
@@ -90,8 +100,8 @@ impl App {
 }
 
 /// Spalten hinter dem Namen, mit ihrer Breite
-const SPALTEN: [(&str, f32); 5] =
-    [("Kontext", 64.0), ("Liest, Token/s", 104.0), ("Schreibt, Token/s", 122.0), ("GPU", 72.0), ("RAM", 72.0)];
+const SPALTEN: [(&str, f32); 6] =
+    [("Kontext", 60.0), ("Liest", 60.0), ("Schreibt", 66.0), ("GPU", 68.0), ("RAM", 68.0), ("Aufgaben", 76.0)];
 /// Platz fuer den Knopf am Ende der Zeile
 const KNOPF: f32 = 36.0;
 
@@ -105,10 +115,12 @@ fn tabelle(ui: &mut egui::Ui, profile: &mut [(Profil, bool)], ergebnisse: &BTree
     let gueltig: Vec<&Messwerte> = profile.iter().filter_map(|(p, _)| ergebnisse.get(&p.name).filter(|m| m.gilt_fuer(p))).collect();
     let bestes = |wert: fn(&Messwerte) -> f64| gueltig.iter().map(|m| wert(m)).fold(0.0, f64::max);
     let (liest, schreibt, mehrere) = (bestes(|m| m.lesen), bestes(|m| m.schreiben), gueltig.len() > 1);
+    let loest = bestes(|m| m.aufgaben.as_ref().map_or(0.0, anteil));
+    let mehrere_loesen = gueltig.iter().filter(|m| m.aufgaben.is_some()).count() > 1;
 
     ui.horizontal(|ui| {
         links(ui, name_breite, |ui| _ = hinweis(ui, "Profil"));
-        SPALTEN.iter().for_each(|(kopf, breite)| zelle(ui, *breite, RichText::new(*kopf).small().weak()));
+        SPALTEN.iter().for_each(|(kopf, breite)| _ = zelle(ui, *breite, RichText::new(*kopf).small().weak()));
     });
     let (mut oeffnen, mut veraltet) = (None, false);
     for (p, an) in profile {
@@ -134,6 +146,13 @@ fn tabelle(ui: &mut egui::Ui, profile: &mut [(Profil, bool)], ergebnisse: &BTree
                 zelle(ui, SPALTEN[2].1, text(tempo(m.schreiben), m.schreiben == schreibt));
                 zelle(ui, SPALTEN[3].1, text(format!("{} GB", gb(m.gpu)), false));
                 zelle(ui, SPALTEN[4].1, text(format!("{} GB", gb(m.ram)), false));
+                match &m.aufgaben {
+                    Some(a) => {
+                        let bestes = mehrere_loesen && anteil(a) == loest;
+                        zelle(ui, SPALTEN[5].1, text(format!("{} von {}", a.geschafft(), a.versucht), bestes)).on_hover_text(einzeln(a));
+                    }
+                    None => _ = zelle(ui, SPALTEN[5].1, RichText::new("–").weak()),
+                }
             }
             if symbolknopf(ui, true, symbol::PFEIL_RECHTS, &format!("Profil „{}“ öffnen", p.name)).clicked() {
                 oeffnen = Some(p.name.clone());
@@ -155,9 +174,22 @@ fn links(ui: &mut egui::Ui, breite: f32, inhalt: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// Rechtsbuendig, damit sich Zahlen vergleichen lassen
-fn zelle(ui: &mut egui::Ui, breite: f32, text: RichText) {
+fn zelle(ui: &mut egui::Ui, breite: f32, text: RichText) -> egui::Response {
     let groesse = Vec2::new(breite, ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(groesse, Layout::right_to_left(Align::Center), |ui| ui.label(text));
+    ui.allocate_ui_with_layout(groesse, Layout::right_to_left(Align::Center), |ui| ui.label(text)).inner
+}
+
+/// So viele Aufgaben hat das Profil geloest, von 0 bis 1
+fn anteil(a: &Stand) -> f64 {
+    a.geschafft() as f64 / a.versucht.max(1) as f64
+}
+
+/// Was misslungen ist, und wie lange eine Aufgabe dauert
+fn einzeln(a: &Stand) -> String {
+    let mal = |n: usize| if a.versucht > ALLE.len() { format!("{n}-mal ") } else { String::new() };
+    let misslungen = a.misslungen.iter().map(|(name, (n, grund))| format!("{name}: {}{grund}", mal(*n)));
+    let dauer = format!("Im Schnitt {} s je Aufgabe", tempo(a.sekunden / a.versucht.max(1) as f64));
+    misslungen.chain([dauer]).collect::<Vec<_>>().join("\n")
 }
 
 /// 7.26 -> „7,3“, 1234.5 -> „1.235“

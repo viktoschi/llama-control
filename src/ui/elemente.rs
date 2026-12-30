@@ -119,6 +119,35 @@ pub fn info_symbol(ui: &mut egui::Ui, groesse: f32) {
 
 // ---------------------------------------------------------------- Flaechen und Zeilen
 
+/// Eintrag einer Liste, ganz anklickbar: oben der Name und rechts, was `neben` zeichnet, darunter klein eine Zeile Text
+pub fn listenzeile(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    name: &str,
+    darunter: &str,
+    neben: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let id = ui.make_persistent_id(id);
+    let beruehrt = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let flaeche = if beruehrt { farben(ui).karte } else { Color32::TRANSPARENT };
+    let rahmen = egui::Frame::new().fill(flaeche).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.style_mut().interaction.selectable_labels = false;
+        textzeile(ui, |ui| {
+            rechts(ui, |ui| {
+                neben(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(name).truncate());
+                });
+            });
+        });
+        ui.add(egui::Label::new(RichText::new(darunter).small().weak()).truncate());
+    });
+    let r = ui.interact(rahmen.response.rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    r
+}
+
 /// Abschnitt ueber die ganze Breite, ohne Kasten; vom vorigen trennt ihn eine feine Linie
 pub fn karte<R>(ui: &mut egui::Ui, inhalt: impl FnOnce(&mut egui::Ui) -> R) -> R {
     if ui.min_rect().height() > 1.0 {
@@ -196,9 +225,34 @@ pub fn kopfzeile(ui: &mut egui::Ui, name: &str, ton: Ton, stand: &str, aktionen:
     });
 }
 
+/// Breite der linken Spalte mit den Beschriftungen
+const SPALTE: f32 = 224.0;
+
+/// Abschnitt mit Symbol und Namen in der linken Spalte, der Inhalt steht daneben und fluchtet mit den Formularen
+pub fn abschnitt(ui: &mut egui::Ui, zeichen: &str, name: &str, inhalt: impl FnOnce(&mut egui::Ui)) {
+    /// so hoch wie eine Zeile daneben, dann stehen Name und erste Zeile auf einer Hoehe
+    const FLAECHE: f32 = 40.0;
+    karte(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(Vec2::new(SPALTE, FLAECHE), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(SPALTE);
+                let f = farben(ui);
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(FLAECHE), egui::Sense::hover());
+                ui.painter().rect_filled(r, 10.0, f.erhoben);
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, zeichen, FontId::new(17.0, symbole()), f.text);
+                ui.add_space(4.0);
+                titel_einfach(ui, name);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                inhalt(ui);
+            });
+        });
+    });
+}
+
 /// Beschriftung links, Bedienelemente rechts; alle Zeilen eines Formulars fluchten
 pub fn zeile<R>(ui: &mut egui::Ui, name: &str, inhalt: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    const SPALTE: f32 = 224.0;
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(Vec2::new(SPALTE, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(SPALTE);
@@ -254,8 +308,7 @@ pub fn vorgang_zeile(ui: &mut egui::Ui, v: &Vorgang) {
             }
         });
         if let Some((fertig, gesamt)) = fortschritt {
-            let breite = ui.available_width().min(560.0);
-            ui.add(fortschrittsbalken((fertig as f64 / gesamt as f64) as f32).desired_width(breite));
+            fortschrittsbalken(ui, (fertig as f64 / gesamt as f64) as f32, 560.0);
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
     }
@@ -270,8 +323,18 @@ pub fn vorgang_zeile(ui: &mut egui::Ui, v: &Vorgang) {
     }
 }
 
-pub fn fortschrittsbalken(anteil: f32) -> egui::ProgressBar {
-    egui::ProgressBar::new(anteil).desired_height(6.0).corner_radius(3)
+/// Schmaler Balken wie bei der Speicheranzeige, hoechstens so breit; gleitet zum naechsten Stand
+pub fn fortschrittsbalken(ui: &mut egui::Ui, anteil: f32, hoechstens: f32) {
+    const HOEHE: f32 = 6.0;
+    let f = farben(ui);
+    let (bahn, r) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(hoechstens), HOEHE), egui::Sense::hover());
+    let anteil = ui.ctx().animate_value_with_time(r.id, anteil.clamp(0.0, 1.0), 0.3);
+    ui.painter().rect_filled(bahn, HOEHE / 2.0, f.erhoben);
+    if anteil > 0.0 {
+        let fertig = Vec2::new((anteil * bahn.width()).max(HOEHE), HOEHE);
+        ui.painter().rect_filled(egui::Rect::from_min_size(bahn.min, fertig), HOEHE / 2.0, f.akzent);
+    }
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("{:.0} %", anteil * 100.0)));
 }
 
 /// Was bei der Installation angeklickt wurde
@@ -328,6 +391,14 @@ pub fn knopf(ui: &mut egui::Ui, an: bool, zeichen: Option<&str>, text: &str) -> 
     let f = farben(ui);
     let job = knopf_text(ui, zeichen, text, FontFamily::Proportional, f.text);
     ui.add_enabled(an, egui::Button::new(job))
+}
+
+/// Knopf am Ende einer Listenzeile; alle sind gleich breit. `name` sagt Vorleseprogrammen, welche Zeile gemeint ist.
+pub fn listenknopf(ui: &mut egui::Ui, an: bool, zeichen: &str, text: &str, name: &str, breite: f32) -> egui::Response {
+    let job = knopf_text(ui, Some(zeichen), text, FontFamily::Proportional, farben(ui).text);
+    let r = ui.add_enabled(an, egui::Button::new(job).min_size(Vec2::new(breite, 32.0)));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, an, name));
+    r
 }
 
 /// Hauptaktion, wenn sie gerade dran ist, sonst ein normaler Knopf
@@ -439,7 +510,8 @@ pub struct Hauptreiter {
 }
 
 impl Hauptreiter {
-    pub fn neu(ui: &egui::Ui, name: &'static str, gewaehlt: bool, stand: &ReiterStand) -> Self {
+    /// Der Zustand endet ab `textbreite` mit …
+    pub fn neu(ui: &egui::Ui, name: &'static str, gewaehlt: bool, stand: &ReiterStand, textbreite: f32) -> Self {
         let f = farben(ui);
         let p = ui.painter();
         let oben = p.layout_no_wrap(name.into(), FontId::new(16.0, halbfett()), if gewaehlt { f.text } else { f.text_leise });
@@ -448,7 +520,7 @@ impl Hauptreiter {
             None => (stand.text.clone(), stand.ton, f.text_leise),
         };
         let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::new(13.5, FontFamily::Proportional), farbe);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(190.0);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(textbreite);
         let unten = p.layout_job(job);
         let einzug = if punkt.is_some() { PUNKT_BREITE } else { 0.0 };
         let breite = oben.size().x.max(unten.size().x + einzug) + 28.0;

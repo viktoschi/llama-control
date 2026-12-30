@@ -1,9 +1,9 @@
-//! Pakete von GitHub (llama.cpp, uv, ComfyUI): Releases abfragen, laden, Pruefsumme vergleichen, entpacken.
+//! Pakete von GitHub (llama.cpp, audio.cpp, uv, ComfyUI): Releases abfragen, laden, Pruefsumme vergleichen, entpacken.
 //! Dazu der Vergleich von Versionsnummern.
 
 use crate::kodierung::hex;
 use crate::vorgang::Vorgang;
-use crate::{felder, konfig, netz};
+use crate::{felder, konfig, netz, system};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -88,11 +88,44 @@ pub fn zahlen(version: &str) -> Vec<u64> {
     version.split('.').map(|t| t.parse().unwrap_or(0)).collect()
 }
 
+// ---------------------------------------------------------------- CUDA
+
+/// Hoechste CUDA-Fassung (13, 5), fuer die das Release ein Paket hat und die der Treiber kann. Die beiden Gruppen in
+/// `muster` sind die Zahlen im Paketnamen. Innerhalb einer Hauptversion laufen neuere Fassungen auch mit etwas aelteren
+/// Treibern.
+pub fn cuda_fassung(r: &Release, muster: &str, treiber: Option<u32>, laufzeit: Option<u32>) -> Option<(u32, u32)> {
+    let re = regex::Regex::new(muster).ok()?;
+    let versionen = r.pakete.iter().filter_map(|p| re.captures(&p.name)).filter_map(|c| Some((c[1].parse().ok()?, c[2].parse().ok()?)));
+    // Antwortet NVML gerade nicht, zaehlt die vorhandene Laufzeit: nie still auf Vulkan wechseln
+    let grenze = treiber.or(laufzeit).unwrap_or(0);
+    versionen.filter(|(haupt, _): &(u32, u32)| *haupt <= grenze).max()
+}
+
+/// Hauptversion der CUDA-Laufzeit (cudart64_13.dll) in diesem Ordner
+pub fn cuda_laufzeit(ordner: &Path) -> Option<u32> {
+    hoechste_nummer(ordner, r"(?i)^cudart64_(\d+)\.dll$")
+}
+
+/// Groesste Zahl, die das Muster in den Dateinamen eines Ordners findet
+pub fn hoechste_nummer(ordner: &Path, muster: &str) -> Option<u32> {
+    let re = regex::Regex::new(muster).ok()?;
+    system::dateien_in(ordner).filter_map(|p| re.captures(p.file_name()?.to_str()?)?[1].parse().ok()).max()
+}
+
 // ---------------------------------------------------------------- Laden
 
 /// Hier liegen heruntergeladene Pakete
 pub fn ablage() -> PathBuf {
     konfig::daten_ordner().join("updates")
+}
+
+/// Laedt alle Pakete einer Fassung; gibt die Pfade in derselben Reihenfolge zurueck
+pub fn alle_holen(pakete: &[Paket], v: &Vorgang) -> Result<Vec<PathBuf>, String> {
+    let laden = |p: &Paket| {
+        v.schritt(format!("{} wird geladen …", p.name));
+        holen(p, v)
+    };
+    pakete.iter().map(laden).collect()
 }
 
 /// Laedt das Paket in den Ordner `updates`. Liegt es dort schon unversehrt, wird es genommen.
@@ -157,6 +190,22 @@ fn durchlesen(mut leser: impl Read, mut weiter: impl FnMut(&[u8]) -> std::io::Re
 }
 
 // ---------------------------------------------------------------- Entpacken
+
+/// Entpackt zip-Pakete in den Ordner eines Programms; seine alte exe bleibt als .alt und kommt nach einem Fehler zurueck
+pub fn einspielen(pakete: &[PathBuf], ziel: &Path, exe: &str) -> Result<(), String> {
+    std::fs::create_dir_all(ziel).map_err(|e| format!("{}: {e}", ziel.display()))?;
+    let programm = ziel.join(exe);
+    let alt = ziel.join(format!("{exe}.alt"));
+    let gesichert = programm.exists();
+    if gesichert {
+        std::fs::rename(&programm, &alt).map_err(|e| format!("{exe} lässt sich nicht ersetzen: {e}"))?;
+    }
+    pakete.iter().try_for_each(|p| zip_entpacken(p, ziel)).inspect_err(|_| {
+        if gesichert {
+            let _ = std::fs::rename(&alt, &programm);
+        }
+    })
+}
 
 pub fn zip_entpacken(zip: &Path, ziel: &Path) -> Result<(), String> {
     let datei = std::fs::File::open(zip).map_err(|e| e.to_string())?;
