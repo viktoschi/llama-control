@@ -213,6 +213,9 @@ fn sprachmodell_bereit(anfrage: &Value, z: &Geteilt, kern: &Steuerung) -> Result
         z.log(format!("Weiche: lade {id} für eine Anfrage"), Art::Info);
         let wechsel = Befehl::Wechsel { modell: id.to_string(), profil: None };
         kern.ausfuehren(wechsel, Duration::from_secs(120)).map_err(|m| (503, format!("Laden von `{id}` fehlgeschlagen: {m}")))?;
+    } else if z.lesen().schlaeft {
+        // gleich wacht es auf und braucht den Platz wieder, den es solange abgegeben hat
+        platz::raeumen(z);
     }
     let beginn = Instant::now();
     while beginn.elapsed() < Duration::from_secs(600) {

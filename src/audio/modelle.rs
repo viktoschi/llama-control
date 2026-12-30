@@ -60,6 +60,8 @@ pub struct Tonmodell {
     /// dafuer laedt es audio.cpp („tts“, „asr“, „gen“ …)
     pub(super) aufgabe: String,
     pub(super) dateien: Vec<PathBuf>,
+    /// liefert den Ton auch schon, waehrend es noch rechnet
+    pub(super) im_fluss: bool,
     /// selbst umgewandelt; audio.cpp kennt dann kein Paket, nur die Datei
     pub(super) eigen: bool,
 }
@@ -197,6 +199,10 @@ fn texte(v: &Value, feld: &str) -> Vec<String> {
     felder::liste(v, feld).iter().filter_map(Value::as_str).map(String::from).collect()
 }
 
+fn im_fluss(familie: &Value) -> bool {
+    felder::liste(familie, "modes").iter().any(|m| m == "streaming")
+}
+
 /// Mit audio.cpp heruntergeladen: Die Begleitdatei nennt Paket und Dateien
 fn paket(begleiter: &Value, familien: &[Value], ordner: &Path) -> Option<Tonmodell> {
     let id = felder::text(begleiter, "package_id");
@@ -213,6 +219,7 @@ fn paket(begleiter: &Value, familien: &[Value], ordner: &Path) -> Option<Tonmode
         groesse: dateien.into_iter().flat_map(|d| d.values()).filter_map(|d| felder::zahl(d, "size")).sum(),
         aufgabe: aufgabe(id, art, &texte(f, "tasks")),
         dateien: dateien.into_iter().flat_map(|d| d.keys()).map(|d| ordner.join(d)).collect(),
+        im_fluss: im_fluss(f),
         eigen: false,
     })
 }
@@ -232,6 +239,7 @@ fn eigenes(datei: &Path, familien: &[Value]) -> Option<Tonmodell> {
         groesse: datei.metadata().map_or(0, |m| m.len()),
         aufgabe: aufgabe(&id, art, &texte(f, "tasks")),
         dateien: vec![datei.into()],
+        im_fluss: im_fluss(f),
         eigen: true,
         id,
     })
@@ -335,6 +343,7 @@ pub mod tests {
             groesse: mib * 1_048_576,
             aufgabe: "tts".into(),
             dateien: Vec::new(),
+            im_fluss: false,
             eigen: false,
         }
     }
@@ -349,11 +358,12 @@ pub mod tests {
         schreiben(
             "model_specs/chatterbox.json",
             json!({"family": "chatterbox", "display_name": "Chatterbox", "category": "tts", "languages": ["de", "en"],
-                   "tasks": ["clone", "tts"], "packages": [{"id": "chatterbox_q8_0"}, {"id": "chatterbox_f16"}]}),
+                   "tasks": ["clone", "tts"], "modes": ["offline"], "packages": [{"id": "chatterbox_q8_0"}, {"id": "chatterbox_f16"}]}),
         );
         schreiben(
             "model_specs/cohere_asr2.json",
             json!({"family": "cohere_asr2", "display_name": "Cohere Transcribe 2.0", "category": "asr", "languages": ["de"],
+                   "modes": ["offline", "streaming"],
                    "packages": [{"id": "cohere_transcribe_2_q8_0", "display_name": "GGUF Q8_0"}]}),
         );
         schreiben(
@@ -384,6 +394,7 @@ pub mod tests {
         assert_eq!((alle[2].familie.as_str(), alle[2].art), ("cohere_asr2", Tonart::Diktat));
         assert_eq!(alle[2].name, "Cohere Transcribe 2.0 Q8_0");
         assert_eq!((alle[0].aufgabe.as_str(), alle[2].aufgabe.as_str()), ("tts", "asr"), "auch ohne Angabe in der Beschreibung");
+        assert_eq!((alle[0].im_fluss, alle[1].im_fluss, alle[2].im_fluss), (false, false, true));
 
         let im_browser = ordner.join("models/Chatterbox-GGUF/a.gguf");
         assert_eq!(gemeint(&alle, "anders", &im_browser), "chatterbox_q8_0");

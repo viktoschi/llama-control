@@ -1,15 +1,17 @@
 //! Eingang zu audio.cpp. `starten` bedient Browser und Programme, die es direkt benutzen, `annehmen` die Fragen nach
 //! Stimme und Diktat an der Weiche. Beide starten audio.cpp bei Bedarf und holen ihm vorher Platz auf der Grafikkarte.
 
-use super::dienst::{self, auftrag, fragen};
+use super::bedarf;
+use super::dienst::{self, auftrag, fragen, fragen_in};
 use super::modelle::{self, Tonart, Tonmodell};
-use crate::kern::{Geteilt, Steuerung};
+use crate::kern::{Art, Geteilt, Steuerung};
 use crate::kodierung::url_dekodieren;
 use crate::weiche::Absage;
 use crate::{felder, konfig, netz, platz, system, threads};
 use serde_json::{Value, json};
 use std::ops::Range;
-use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tiny_http::{Method, Request};
 use ureq::Body;
 use ureq::http::Response;
@@ -17,6 +19,9 @@ use ureq::http::Response;
 /// Stimmen, die Programme fuer OpenAI eingestellt haben. Hier heissen sie anders; gemeint ist dann irgendeine.
 const OPENAI_STIMMEN: [&str; 13] =
     ["alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage", "shimmer", "verse"];
+
+/// Kopfzeile von Programmen, die sich sonst selbst helfen: Sie wollen nur Ton, der sofort kommt und niemandem Platz nimmt
+const NUR_WENN_FREI: &str = "X-Only-On-Free-GPU";
 
 /// Was eine Anfrage vor dem Weiterreichen braucht: die Antwort von audio.cpp und, solange sie laeuft, der Platz dafuer
 type Beantwortet = Result<(Response<Body>, Option<platz::Ton>), Absage>;
@@ -37,7 +42,7 @@ fn direkt(mut anfrage: Request, z: &Geteilt, kern: &Steuerung) {
     let pfad = pfad(&anfrage).to_string();
     let antwort = port_dafuer(anfrage.method(), &pfad, z).and_then(|port| {
         let name = || modellname(&anfrage, &rumpf, &wert);
-        let ton = if rechnet(&pfad) { platz_holen(port, &name(), &wert, false, z, kern)? } else { None };
+        let ton = if rechnet(&pfad) { platz_holen(&name(), &wert, false, z, kern)? } else { None };
         Ok((weiterreichen(&anfrage, port, anfrage.url(), rumpf)?, ton))
     });
     if *anfrage.method() == Method::Post && pfad.starts_with("/v1/ui/models") {
@@ -95,9 +100,16 @@ fn sprechen_oder_schreiben(anfrage: &Request, rumpf: Vec<u8>, wert: Value, z: &G
         finden()
     });
     let modell = modell.map_err(|e| (404, e))?;
-    let port = dienst::sicherstellen(z).map_err(|e| (503, e))?;
-    let ton = platz_holen(port, &modell.id, &Value::Null, false, z, kern)?;
-    anmelden(port, &modell).map_err(|e| (500, e))?;
+    // so erkennt es auch audio.cpp
+    let im_fluss = modell.im_fluss && (felder::ja(&wert, "stream") || wert.get("stream_format").is_some());
+    let (port, ton) = if kopf(anfrage, NUR_WENN_FREI).is_empty() {
+        let port = dienst::sicherstellen(z).map_err(|e| (503, e))?;
+        let ton = platz_holen(&modell.id, &angaben(&modell, im_fluss), false, z, kern)?;
+        anmelden(port, &modell, im_fluss).map_err(|e| (500, e))?;
+        (port, ton)
+    } else {
+        nur_wenn_frei(&modell, im_fluss, z)?
+    };
     let ziel = match pfad.ends_with("/voices") {
         true => format!("/v1/audio/voices?model={}", modell.id),
         false => format!("/v1{}", pfad.strip_prefix("/v1").unwrap_or(pfad)),
@@ -106,16 +118,71 @@ fn sprechen_oder_schreiben(anfrage: &Request, rumpf: Vec<u8>, wert: Value, z: &G
     Ok((weiterreichen(anfrage, port, &ziel, rumpf)?, ton))
 }
 
-/// Laedt das Modell in den Speicher; audio.cpp kennt es danach unter seinem Namen. Ist es schon geladen, aendert sich nichts.
-pub(super) fn anmelden(port: u16, modell: &Tonmodell) -> Result<(), String> {
-    let mut angaben = json!({"id": modell.id, "task": modell.aufgabe, "mode": "offline"});
+/// Laedt das Modell in den Speicher; audio.cpp kennt es danach unter seinem Namen. Ist es schon so geladen, aendert sich nichts.
+pub(super) fn anmelden(port: u16, modell: &Tonmodell, im_fluss: bool) -> Result<(), String> {
+    auftrag(port, "/v1/models/load", &angaben(modell, im_fluss))?;
+    bedarf::geladen(&modell.id, betriebsart(im_fluss));
+    Ok(())
+}
+
+/// Was audio.cpp zum Laden wissen muss
+pub(super) fn angaben(modell: &Tonmodell, im_fluss: bool) -> Value {
+    let mut angaben = json!({"id": modell.id, "task": modell.aufgabe, "mode": betriebsart(im_fluss)});
     if modell.eigen {
         angaben["path"] = json!(modell.dateien.first());
         angaben["family"] = json!(modell.familie);
     } else {
         angaben["package_id"] = json!(modell.id);
     }
-    auftrag(port, "/v1/models/load", &angaben).map(|_| ())
+    angaben
+}
+
+/// audio.cpp liefert Ton nur dann im Fluss, wenn das Modell dafuer geladen ist
+fn betriebsart(im_fluss: bool) -> &'static str {
+    if im_fluss { "streaming" } else { "offline" }
+}
+
+/// Antwortet nur, wenn das Modell schon bereitsteht. Sonst laedt es im Hintergrund, und erst die naechste Anfrage hat etwas davon.
+fn nur_wenn_frei(modell: &Tonmodell, im_fluss: bool, z: &Geteilt) -> Result<(u16, Option<platz::Ton>), Absage> {
+    if konfig::einstellungen_laden().audio_cpu {
+        return Err((503, "audio.cpp rechnet auf dem Prozessor.".into()));
+    }
+    if let Some((port, ton)) = platz::ton_nebenher(|| dienst::port().filter(|port| bereit(*port, modell, im_fluss))) {
+        return Ok((port, Some(ton)));
+    }
+    let (m, z) = (modell.clone(), z.clone());
+    threads::im_hintergrund(move || nebenher_laden(&m, im_fluss, &z));
+    Err((503, format!("{} ist noch nicht geladen, oder die Grafikkarte ist gerade belegt.", modell.name)))
+}
+
+/// Steht das Modell so im Speicher, wie es die Anfrage braucht?
+fn bereit(port: u16, modell: &Tonmodell, im_fluss: bool) -> bool {
+    // waehrend audio.cpp laedt, antwortet es nicht
+    let liste = fragen_in(port, "/v1/models", Duration::from_millis(300)).unwrap_or_default();
+    let dieses = |m: &Value| felder::text(m, "id") == modell.id && felder::text(m, "mode") == betriebsart(im_fluss);
+    felder::liste(&liste, "data").iter().any(|m| felder::ja(m, "loaded") && dieses(m))
+}
+
+/// Laedt das Modell, wenn es neben alles passt, was schon da ist
+fn nebenher_laden(modell: &Tonmodell, im_fluss: bool, z: &Geteilt) {
+    /// Wann es zuletzt nicht ging. Die Sperre haelt, wer gerade laedt; das reicht fuer alle.
+    static GESCHEITERT: Mutex<Option<Instant>> = Mutex::new(None);
+    const PAUSE: Duration = Duration::from_secs(5 * 60);
+    let Ok(mut gescheitert) = GESCHEITERT.try_lock() else { return };
+    if gescheitert.is_some_and(|wann| wann.elapsed() < PAUSE) {
+        return;
+    }
+    let passt = || {
+        // audio.cpp behaelt nur ein Modell; ein anderes benutzt vielleicht gerade jemand
+        let anderes = dienst::im_speicher().is_some_and(|id| id != modell.id);
+        (!anderes && platz::passt_daneben(|| bedarf::fehlt(&modell.id, &angaben(modell, im_fluss)))).then_some(())
+    };
+    let Some(((), _ton)) = platz::ton_nebenher(passt) else { return };
+    z.log(format!("audio.cpp lädt {} für die nächste Anfrage", modell.name), Art::Info);
+    if let Err(e) = dienst::sicherstellen(z).and_then(|port| anmelden(port, modell, im_fluss)) {
+        z.log(format!("{} ließ sich nicht laden: {e}", modell.name), Art::Fehler);
+        *gescheitert = Some(Instant::now());
+    }
 }
 
 /// Setzt den Namen ein, unter dem audio.cpp das Modell kennt, und bei Stimmen, was dem Programm fehlt
@@ -125,6 +192,13 @@ pub(super) fn ergaenzen(port: u16, modell: &Tonmodell, inhalt: &str, rumpf: Vec<
     }
     wert["model"] = json!(modell.id);
     if modell.art == Tonart::Stimme {
+        // Manche koennen nur am Stueck vorlesen: dann kommt der Ton eben auf einmal. Als Ereignisse („sse“) geht es gar nicht.
+        if !modell.im_fluss
+            && felder::text(&wert, "stream_format") == "audio"
+            && let Some(felder) = wert.as_object_mut()
+        {
+            felder.retain(|name, _| !name.starts_with("stream"));
+        }
         if wert.get("voice_ref").is_none()
             && let Some(stimme) = ersatzstimme(port, &modell.id, felder::text(&wert, "voice"))
         {
@@ -169,49 +243,11 @@ pub fn stimme_waehlen<'a>(stimmen: &'a [String], gewaehlt: Option<&str>) -> Opti
 
 /// Solange der Rueckgabewert lebt, bleibt der Platz fuer audio.cpp. Rechnet es auf dem Prozessor, ist nichts zu tun.
 /// `von_hand`: Jemand hat es angeklickt, dann gilt der Schalter fuer das automatische Laden nicht.
-pub(super) fn platz_holen(
-    port: u16,
-    name: &str,
-    wert: &Value,
-    von_hand: bool,
-    z: &Geteilt,
-    kern: &Steuerung,
-) -> Result<Option<platz::Ton>, Absage> {
+pub(super) fn platz_holen(name: &str, wert: &Value, von_hand: bool, z: &Geteilt, kern: &Steuerung) -> Result<Option<platz::Ton>, Absage> {
     if konfig::einstellungen_laden().audio_cpu {
         return Ok(None);
     }
-    let fehlt = || {
-        let liste = fragen(port, "/v1/models").unwrap_or_default();
-        bedarf_mib(felder::liste(&liste, "data"), &modelle::alle(), name, wert)
-    };
-    platz::ton_beginnen(fehlt, von_hand, z, kern).map(Some)
-}
-
-/// Grafikspeicher, den das Modell noch braucht, grob geschaetzt: die Gewichte, ein Viertel dazu und 1,5 GB zum Rechnen.
-/// `wert` ist die Anfrage; beim Laden steht der Pfad darin.
-fn bedarf_mib(angemeldet: &[Value], pakete: &[Tonmodell], name: &str, wert: &Value) -> f64 {
-    let gewichte = |id: &str, eintrag: &Value| {
-        let paket = pakete.iter().find(|m| m.id == id).map(|m| m.groesse);
-        paket.unwrap_or_else(|| groesse(Path::new(felder::text(eintrag, "path")))) as f64 / 1_048_576.0
-    };
-    let eintrag = angemeldet.iter().find(|m| felder::text(m, "id") == name).unwrap_or(wert);
-    if felder::ja(eintrag, "loaded") {
-        return 0.0;
-    }
-    let bedarf = match gewichte(name, eintrag) {
-        0.0 => 4_000.0,
-        mib => mib * 1.25 + 1_500.0,
-    };
-    // es behaelt nur ein Modell, das bisherige macht vorher Platz
-    let geladen = angemeldet.iter().filter(|m| felder::ja(m, "loaded"));
-    let wird_frei: f64 = geladen.map(|m| gewichte(felder::text(m, "id"), m)).sum();
-    (bedarf - wird_frei).max(0.0)
-}
-
-/// Bytes einer Datei oder aller Dateien eines Ordners
-fn groesse(pfad: &Path) -> u64 {
-    let bytes = |p: &Path| p.metadata().map_or(0, |m| m.len());
-    if pfad.is_dir() { system::dateien_unter(pfad).iter().map(|p| bytes(p)).sum() } else { bytes(pfad) }
+    platz::ton_beginnen(|| bedarf::fehlt(name, wert), von_hand, z, kern).map(Some)
 }
 
 // ---------------------------------------------------------------- Anfragen lesen und weiterreichen
@@ -313,19 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn platzbedarf() {
-        let angemeldet = [json!({"id": "a", "loaded": true}), json!({"id": "b", "loaded": false})];
-        let bedarf = |name| bedarf_mib(&angemeldet, &[irgendeins("a", 1000), irgendeins("b", 2000)], name, &Value::Null);
-        assert_eq!((bedarf("a"), bedarf("b"), bedarf("c")), (0.0, 3000.0, 3000.0), "a wird frei");
-        assert_eq!(bedarf_mib(&[], &[irgendeins("b", 2000)], "b", &Value::Null), 4000.0);
-        let datei = std::env::temp_dir().join(format!("llama_control_ton_{}", std::process::id()));
-        std::fs::write(&datei, vec![0u8; 1_048_576]).unwrap();
-        let laden = json!({"id": "neu", "path": datei.to_string_lossy()});
-        assert_eq!(bedarf_mib(&[], &[], "neu", &laden), 1501.25, "beim Laden steht der Pfad in der Anfrage");
-        std::fs::remove_file(&datei).unwrap();
-    }
-
-    #[test]
     fn nur_arbeit_braucht_platz() {
         for pfad in ["/v1/audio/speech", "/v1/audio/transcriptions/details", "/v1/tasks/run", "/v1/models/load"] {
             assert!(rechnet(pfad), "{pfad}");
@@ -342,15 +365,19 @@ mod tests {
         let ordner = std::env::temp_dir().join(format!("llama_control_tor_{}", std::process::id()));
         crate::attrappe::audio(port, ordner.clone());
         let modell = irgendeins("chatterbox_q8_0", 1);
-        assert!(anmelden(port, &modell).unwrap_err().contains("not installed"), "erst laden");
+        assert!(anmelden(port, &modell, false).unwrap_err().contains("not installed"), "erst laden");
         auftrag(port, "/v1/ui/models/install", &json!({"id": modell.id})).unwrap();
-        anmelden(port, &modell).unwrap();
-        anmelden(port, &modell).unwrap();
+        assert!(!bereit(port, &modell, false));
+        anmelden(port, &modell, true).unwrap();
+        assert_eq!((bereit(port, &modell, true), bereit(port, &modell, false)), (true, false), "nur im Fluss");
+        anmelden(port, &modell, false).unwrap();
+        assert_eq!((bereit(port, &modell, true), bereit(port, &modell, false)), (false, true), "umgestellt");
         assert_eq!(felder::liste(&fragen(port, "/v1/models").unwrap(), "data").len(), 1);
         let eigenes = Tonmodell { eigen: true, dateien: vec![ordner.join("meine.gguf")], ..irgendeins("meine", 1) };
-        assert!(anmelden(port, &eigenes).unwrap_err().contains("not found"), "ohne Paket gilt der Pfad");
+        assert!(anmelden(port, &eigenes, false).unwrap_err().contains("not found"), "ohne Paket gilt der Pfad");
         std::fs::write(&eigenes.dateien[0], "").unwrap();
-        anmelden(port, &eigenes).unwrap();
+        anmelden(port, &eigenes, false).unwrap();
+        assert!(!bereit(port, &modell, false) && bereit(port, &eigenes, false), "es behaelt nur eines");
 
         let ergaenzt = |wert: Value| {
             let rumpf = wert.to_string().into_bytes();
@@ -363,6 +390,9 @@ mod tests {
         assert_eq!((felder::text(&a, "voice"), felder::text(&a, "language")), ("demo_01_man", "en"), "Genanntes bleibt");
         assert_eq!(felder::text(&ergaenzt(json!({"input": "Hi", "voice": "gibtsnicht"})), "voice"), "gibtsnicht");
         assert!(ergaenzt(json!({"input": "Hi", "voice_ref": "a.wav"})).get("voice").is_none());
+        let a = ergaenzt(json!({"input": "Hi", "stream": true, "stream_format": "audio"}));
+        assert!(a.get("stream").is_none() && a.get("stream_format").is_none(), "kommt dann am Stueck");
+        assert!(felder::ja(&ergaenzt(json!({"input": "Hi", "stream": true})), "stream"), "Ereignisse lehnt audio.cpp ab");
         let _ = std::fs::remove_dir_all(ordner);
 
         let da = ["demo_01_man", "alba", "vera"].map(String::from);

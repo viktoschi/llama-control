@@ -98,7 +98,8 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
   Dateien für Qwen4, die vor Mitte Dezember 2026 umgewandelt wurden, fehlt ein Eintrag (`dflash.target_feature_tap`). Damit rät
   DFlash2 meist falsch, „Auto“ bleibt dann bei MTP.
 - **Messungen:** Nach jedem Start liest die Steuerung die Puffer aus `logs\start.log` (`-lv 4`) und den
-  GPU-Zuwachs und speichert sie in `messwerte.json`. Der nächste Plan rechnet damit.
+  GPU-Zuwachs und speichert sie in `messwerte.json`. Der nächste Plan rechnet damit. Was eine Stimme oder ein anderes Modell von
+  audio.cpp braucht, misst sie beim ersten Rechnen (`messwerte_ton.json`); bis dahin ist es geschätzt.
 - **Startmodelle:** Wer noch kein Modell hat, lädt beim ersten Start oder unter „Modelle hinzufügen“ mit einem Klick MiniCPM5 1B (0,7 GB)
   oder 2B (1,6 GB) von Hugging Face, mit fester Prüfsumme und den Werten des Herstellers.
 - **Modelle von Hugging Face:** „Modelle hinzufügen“ sucht dort nach GGUF-Modellen und zeigt zu jeder Fassung vor dem Download,
@@ -171,6 +172,10 @@ OpenCode ─► LiteLLM 127.0.0.1:4000 ─┬─► Cloud-Anbieter (aus litellm\
 - **audio.cpp:** `POST /v1/audio/speech` und `/v1/audio/transcriptions` der Weiche laden das verlangte Modell und starten audio.cpp bei
   Bedarf. Seine eigene Oberfläche und alle übrigen Schnittstellen liegen auf Port 8097 (`audio_port`). Auch dort holt Llama Control
   vor jedem Auftrag Platz auf der Grafikkarte (Log `logs\audio.log`).
+  Mit `"stream": true, "stream_format": "audio", "response_format": "pcm"` kommt der Ton Stück für Stück, noch während er entsteht;
+  das können zum Beispiel Pocket TTS und Supertonic. Ein Programm, das zur Not selbst sprechen kann, schickt die Kopfzeile
+  `X-Only-On-Free-GPU: 1` mit: Dann wird für es nichts entladen, und es wartet auf niemanden. Ist das Modell noch nicht geladen, kommt
+  sofort 503, und es lädt im Hintergrund, falls es neben alles andere passt und kein fremdes Programm die Grafikkarte auslastet.
 - **Fremde Webseiten bleiben draußen:** Ein Browser lässt jede Webseite Anfragen an den eigenen PC schicken. Weiche und
   Steuer-API lehnen sie ab, erlaubt sind nur Seiten von diesem PC. Ein llama-server nimmt im Browser nur seinen eigenen Chat an.
   Soll eine andere Chat-Oberfläche direkt mit ihm reden, gehört ihre Adresse in „Weitere Argumente“ (`--cors-origins http://…`).
@@ -255,7 +260,7 @@ Nur im Debug-Build (`target\debug\LlamaControl.exe`):
   mit echten Prozessen. `LLAMA_TEST_TON=5` lässt den Ersatz für audio.cpp fünf Sekunden rechnen,
   `LLAMA_TEST_ABSTURZ=<Paket>` nach dem Laden dieses Pakets abstürzen.
 - `LLAMA_TEST_SPEICHER=22500,24576,21000,32700` gibt GPU und RAM vor (je frei und gesamt, MiB), damit Pläne vergleichbar sind. Ein
-  fünfter Wert sagt, wie viel Windows noch zusagen kann.
+  fünfter Wert sagt, wie viel Windows noch zusagen kann. `LLAMA_TEST_LAST=5` gibt die Auslastung der Grafikkarte vor (Prozent).
 
 ## Dateien
 
@@ -286,7 +291,7 @@ rund 70 KB bis zum Programmende.
 | `selbstupdate` | neues Release von Llama Control laden, die exe tauschen, neu starten |
 | `litellm\` | `mod` Dienst und Schlüssel, `anbieter` Cloud-Modelle und Namen, `konfiguration` config.yaml, `bedarf` erst bei Bedarf starten, `installation` Python, Version, Update |
 | `comfy\` | `mod` Bildmodelle und Startoptionen, `dienst` Start und Ende, `familie` Bildmodelle erkennen, `rechnen` Bilder, `vorlagen` fertige Workflows, `installation` Version, Update |
-| `audio\` | `dienst` Start und Ende, `modelle` was auf dem PC liegt, `bedienung` Laden, Entladen und Anhören, `tor` Eingang für Browser und Programme, `umweg` Downloads, `installation` Version, Update |
+| `audio\` | `dienst` Start und Ende, `modelle` was auf dem PC liegt, `bedarf` Grafikspeicher je Modell, `bedienung` Laden, Entladen und Anhören, `tor` Eingang für Browser und Programme, `umweg` Downloads, `installation` Version, Update |
 | `nutzung` | Verbrauch je Tag und Modell |
 
 **Vom Modell zum Startbefehl:** `gguf` liest den Kopf der Datei, `analyse` macht daraus Gewichte, Kontextbedarf, Engram und
@@ -294,7 +299,7 @@ Fähigkeiten, `plan` rechnet mit Profil und Messwerten den Speicherplan, `startb
 
 **Einstellungen (`konfig\`):** `modelle` modelle.json, `profile` `profile\<id>\<Name>.json`, `einstellungen` einstellungen.json,
 `ordner` wo die Programme liegen, `dateien` sicheres Lesen und Schreiben. Alle Daten liegen neben der exe, dazu
-`messwerte.json`, `vergleiche.json`, `nutzung.json` und `logs\`.
+`messwerte.json`, `messwerte_ton.json`, `vergleiche.json`, `nutzung.json` und `logs\`.
 
 **Oberfläche (`ui\`, egui):** `mod` Stand des Fensters, `rahmen` Kopf und Fuß, `liste` Modelle links, `modell` ein Modell,
 `vergleich` seine Profile, `bibliothek` und `suche` neue Modelle, `einrichtung` erster Start, `einstellungen`, `anschluss`, `selbst`

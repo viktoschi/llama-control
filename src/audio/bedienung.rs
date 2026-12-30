@@ -5,7 +5,7 @@ use super::{dienst, modelle, tor};
 use crate::kern::{Geteilt, Steuerung};
 use crate::vorgang::{Ergebnis, Vorgang};
 use crate::{platz, system};
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// Das Modell im Speicher und womit es vorlesen kann
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -31,9 +31,9 @@ fn bereitstellen(m: &Tonmodell, v: &Vorgang, z: &Geteilt, kern: &Steuerung) -> R
     v.schritt("audio.cpp startet …");
     let port = dienst::sicherstellen(z)?;
     v.schritt("wartet auf freien Speicher …");
-    let platz = tor::platz_holen(port, &m.id, &Value::Null, true, z, kern).map_err(|(_, e)| e)?;
+    let platz = tor::platz_holen(&m.id, &tor::angaben(m, false), true, z, kern).map_err(|(_, e)| e)?;
     v.schritt("wird geladen …");
-    tor::anmelden(port, m)?;
+    tor::anmelden(port, m, false)?;
     Ok((port, platz))
 }
 

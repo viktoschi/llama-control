@@ -124,6 +124,12 @@ your tool ─► LiteLLM :4000 ─┬─► cloud providers
                                                └─► audio.cpp (speech, transcription)
 ```
 
+**Speech arrives while it is being computed.** With `"stream": true, "stream_format": "audio", "response_format": "pcm"`,
+`/v1/audio/speech` sends raw audio piece by piece; Pocket TTS and Supertonic can do this, for example. A program that can speak by
+itself if need be adds the header `X-Only-On-Free-GPU: 1`. Then nothing is unloaded for it, and it never has to wait: if the model is
+not loaded yet, it gets a 503 right away, and the model loads in the background, provided it fits next to everything else and no other
+program keeps the GPU busy.
+
 **Websites are kept out.** Browsers let any website send requests to your own PC. The gateway and the control API refuse them and
 accept only pages served from this PC. llama-server accepts only its own chat page; to let another web front end talk to it directly,
 add `--cors-origins http://…` to the extra arguments of the profile.

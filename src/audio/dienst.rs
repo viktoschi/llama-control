@@ -1,7 +1,7 @@
 //! audio.cpp starten und beenden. Es lauscht auf einem freien Port; Browser und Programme kommen durch `tor` herein.
 
 use super::installation::server_finden;
-use super::{modelle, umweg};
+use super::{bedarf, modelle, umweg};
 use crate::kern::{Art, Geteilt};
 use crate::prozess::{Anlauf, Dienstprozess};
 use crate::threads::sperren;
@@ -72,6 +72,9 @@ pub fn sicherstellen(z: &Geteilt) -> Result<u16, String> {
             z.log(format!("audio.cpp gestartet (PID {pid})"), Art::Info);
             let z = z.clone();
             threads::im_hintergrund(move || ende_melden(pid, &z));
+            if rechenwerk != "cpu" {
+                threads::im_hintergrund(move || bedarf::zusehen(pid));
+            }
             Ok(port)
         }
         Anlauf::Beendet(ende) => Err(format!("audio.cpp hat sich beendet ({ende}), siehe {}", log_pfad().display())),
@@ -125,7 +128,12 @@ fn antwort_lesen(antwort: Result<ureq::http::Response<ureq::Body>, ureq::Error>)
 
 /// Auskunft holen
 pub(super) fn fragen(port: u16, pfad: &str) -> Result<Value, String> {
-    antwort_lesen(netz::agent_lokal(Duration::from_secs(10)).get(&format!("http://127.0.0.1:{port}{pfad}")).call())
+    fragen_in(port, pfad, Duration::from_secs(10))
+}
+
+/// Auskunft holen, solange die Frist reicht
+pub(super) fn fragen_in(port: u16, pfad: &str, frist: Duration) -> Result<Value, String> {
+    antwort_lesen(netz::agent_lokal(frist).get(&format!("http://127.0.0.1:{port}{pfad}")).call())
 }
 
 /// Auftrag geben; Laden kann dauern

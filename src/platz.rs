@@ -3,13 +3,14 @@
 //! haelt, gibt sie ab, wenn ein anderer den Platz braucht oder ihn laenger niemand benutzt hat.
 
 use crate::analyse::Analyse;
+use crate::grafikkarte::Grafikkarte;
 use crate::kern::{Art, Befehl, Geteilt, Steuerung, Zustand};
 use crate::konfig::{Modell, Profil};
 use crate::speicher::Speicher;
 use crate::threads::sperren;
 use crate::weiche::{Absage, auto_laden};
 use crate::{audio, comfy, konfig, plan};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 /// immer nur ein Wechsel zur selben Zeit
@@ -34,7 +35,7 @@ static GAESTE: [&Gast; 2] = [&COMFY, &AUDIO];
 /// Zaehlt, was gerade laeuft; ein Wechsel wartet, bis es nichts mehr ist
 struct Laufende {
     zahl: Mutex<usize>,
-    fertig: Condvar,
+    geaendert: Condvar,
 }
 
 /// Solange dieser Wert lebt, gilt die Antwort als laufend (auch bei Abbruch der Gegenstelle wird er frei)
@@ -42,7 +43,7 @@ pub struct Laufend<'a>(&'a Laufende);
 
 impl Laufende {
     const fn neu() -> Laufende {
-        Laufende { zahl: Mutex::new(0), fertig: Condvar::new() }
+        Laufende { zahl: Mutex::new(0), geaendert: Condvar::new() }
     }
 
     fn zahl(&self) -> usize {
@@ -51,21 +52,31 @@ impl Laufende {
 
     fn beginnen(&self) -> Laufend<'_> {
         *sperren(&self.zahl) += 1;
+        self.geaendert.notify_all();
         Laufend(self)
     }
 
     /// true, sobald nichts mehr laeuft; false nach Ablauf der Frist
     fn abwarten(&self, frist: Duration) -> bool {
-        let warten = self.fertig.wait_timeout_while(sperren(&self.zahl), frist, |n| *n > 0);
+        self.bis(|zahl| zahl == 0, frist)
+    }
+
+    /// true, sobald etwas laeuft; false nach Ablauf der Frist
+    fn erwarten(&self, frist: Duration) -> bool {
+        self.bis(|zahl| zahl > 0, frist)
+    }
+
+    fn bis(&self, passt: impl Fn(usize) -> bool, frist: Duration) -> bool {
+        let warten = self.geaendert.wait_timeout_while(sperren(&self.zahl), frist, |zahl| !passt(*zahl));
         let (zahl, _) = warten.unwrap_or_else(PoisonError::into_inner);
-        *zahl == 0
+        passt(*zahl)
     }
 }
 
 impl Drop for Laufend<'_> {
     fn drop(&mut self) {
         *sperren(&self.0.zahl) -= 1;
-        self.0.fertig.notify_all();
+        self.0.geaendert.notify_all();
     }
 }
 
@@ -276,10 +287,7 @@ pub fn ton_beginnen(bedarf_mib: impl Fn() -> f64, von_hand: bool, z: &Geteilt, k
     loop {
         let sperre = sperre();
         let bedarf = bedarf_mib();
-        let passt = || {
-            let s = Speicher::jetzt();
-            s.gpu_gesamt == 0.0 || s.gpu_frei >= bedarf
-        };
+        let passt = || reicht(bedarf);
         if !passt() {
             COMFY.raeumen(AUDIO.name, z);
         }
@@ -303,6 +311,42 @@ pub fn ton_beginnen(bedarf_mib: impl Fn() -> f64, von_hand: bool, z: &Geteilt, k
     }
 }
 
+/// Rechnet audio.cpp auf der Grafikkarte? Wartet hoechstens `frist` darauf.
+pub fn ton_erwarten(frist: Duration) -> bool {
+    TOENE.erwarten(frist)
+}
+
+/// Reicht der freie Grafikspeicher? Ohne NVIDIA-Karte verraet ihn niemand, dann gilt ja.
+fn reicht(bedarf_mib: f64) -> bool {
+    let s = Speicher::jetzt();
+    s.gpu_gesamt == 0.0 || s.gpu_frei >= bedarf_mib
+}
+
+/// Platz fuer audio.cpp, ohne zu warten und ohne dass jemand seinen hergeben muss. `frage` sagt mit gehaltener Sperre, ob es
+/// losgehen kann; None, wenn nicht oder wenn gerade jemand wechselt.
+pub fn ton_nebenher<T>(frage: impl FnOnce() -> Option<T>) -> Option<(T, Ton)> {
+    /// Wer nur nachsieht, haelt die Sperre ein paar Millisekunden, ein Wechsel Minuten
+    const GEDULD: Duration = Duration::from_millis(50);
+    let beginn = Instant::now();
+    let _sperre = loop {
+        match SPERRE.try_lock() {
+            Ok(sperre) => break sperre,
+            Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(TryLockError::WouldBlock) if beginn.elapsed() >= GEDULD => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    frage().map(|antwort| (antwort, Ton(TOENE.beginnen())))
+}
+
+/// Passt es neben alles, was schon auf der Grafikkarte liegt? Rechnet dort ein fremdes Programm, etwa ein Spiel, gilt nein.
+pub fn passt_daneben(bedarf_mib: impl FnOnce() -> f64) -> bool {
+    /// Prozent. Fenster und Videos bleiben meist darunter; Spiele mit begrenzter Bildrate liegen oft nur bei der Haelfte.
+    const FREMDE_ARBEIT: u32 = 30;
+    let fremde = ANTWORTEN.zahl() == 0 && Grafikkarte::jetzt().is_some_and(|karte| karte.last >= FREMDE_ARBEIT);
+    !fremde && reicht(bedarf_mib())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,10 +355,10 @@ mod tests {
     #[test]
     fn wechsel_wartet_auf_antworten() {
         let l = Laufende::neu();
-        assert!(l.abwarten(Duration::ZERO));
+        assert!(l.abwarten(Duration::ZERO) && !l.erwarten(Duration::from_millis(20)));
         let (a, b) = (l.beginnen(), l.beginnen());
         drop(a);
-        assert!(!l.abwarten(Duration::from_millis(20)), "eine Antwort laeuft noch");
+        assert!(!l.abwarten(Duration::from_millis(20)) && l.erwarten(Duration::ZERO), "eine Antwort laeuft noch");
         std::thread::scope(|s| {
             s.spawn(move || {
                 std::thread::sleep(Duration::from_millis(50));
@@ -323,6 +367,20 @@ mod tests {
             assert!(l.abwarten(Duration::from_secs(10)));
         });
         assert_eq!(l.zahl(), 0);
+    }
+
+    #[test]
+    fn nebenher_wartet_nicht() {
+        let sperre = sperre();
+        let beginn = Instant::now();
+        let gefragt = std::thread::spawn(|| ton_nebenher(|| Some(1)).is_some());
+        assert!(!gefragt.join().unwrap() && beginn.elapsed() < Duration::from_secs(5), "ein Wechsel laeuft");
+        drop(sperre);
+        assert!(ton_nebenher(|| None::<u16>).is_none());
+        let (port, ton) = ton_nebenher(|| Some(7u16)).unwrap();
+        assert!(port == 7 && TOENE.zahl() > 0 && ruhe().is_none(), "gilt als Arbeit, bis es fertig ist");
+        drop(ton);
+        assert!(AUDIO.haelt());
     }
 
     #[test]

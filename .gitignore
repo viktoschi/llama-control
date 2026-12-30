@@ -15,6 +15,7 @@ bilder.json
 /download_comfy.json
 einstellungen.json
 messwerte.json
+messwerte_ton.json
 nutzung.json
 *.defekt
 *.neu
