@@ -185,12 +185,29 @@ fn nebenher_laden(modell: &Tonmodell, im_fluss: bool, z: &Geteilt) {
     }
 }
 
+/// Welche Sprache wir TinyASR nennen, wenn die Anfrage keine mitbringt: die von Windows, sonst die erste des Pakets.
+/// TinyASR erkennt die Sprache nicht selbst und lehnt Anfragen ohne `language` ab.
+pub(super) fn standardsprache(modell: &Tonmodell) -> &str {
+    let eigene = system::sprache();
+    modell
+        .sprachen
+        .iter()
+        .map(String::as_str)
+        .find(|s| *s == eigene)
+        .or_else(|| modell.sprachen.first().map(String::as_str))
+        .unwrap_or("en")
+}
+
 /// Setzt den Namen ein, unter dem audio.cpp das Modell kennt, und bei Stimmen, was dem Programm fehlt
 pub(super) fn ergaenzen(port: u16, modell: &Tonmodell, inhalt: &str, rumpf: Vec<u8>, mut wert: Value) -> Vec<u8> {
     if !wert.is_object() {
-        return formular_mit_modell(rumpf, inhalt, &modell.id);
+        let rumpf = formular_mit_modell(rumpf, inhalt, &modell.id);
+        return if modell.familie == "tinyasr" { formular_ergaenzen(rumpf, inhalt, "language", standardsprache(modell)) } else { rumpf };
     }
     wert["model"] = json!(modell.id);
+    if modell.familie == "tinyasr" && felder::text(&wert, "language").is_empty() {
+        wert["language"] = json!(standardsprache(modell));
+    }
     if modell.art == Tonart::Stimme {
         // Manche koennen nur am Stueck vorlesen: dann kommt der Ton eben auf einmal. Als Ereignisse („sse“) geht es gar nicht.
         if !modell.im_fluss
@@ -312,13 +329,29 @@ fn formularfeld(rumpf: &[u8], grenze: &str, name: &str) -> Option<Range<usize>> 
     }
 }
 
-fn formular_mit_modell(mut rumpf: Vec<u8>, inhalt: &str, id: &str) -> Vec<u8> {
+fn formular_mit_modell(rumpf: Vec<u8>, inhalt: &str, id: &str) -> Vec<u8> {
+    formular_setzen(rumpf, inhalt, "model", id)
+}
+
+/// Ersetzt das Feld `name` im Formular oder haengt es vorn an, wenn es fehlt
+fn formular_setzen(mut rumpf: Vec<u8>, inhalt: &str, name: &str, wert: &str) -> Vec<u8> {
     let Some(grenze) = grenze(inhalt) else { return rumpf };
-    let (wo, neu) = match formularfeld(&rumpf, &grenze, "model") {
-        Some(wo) => (wo, id.to_string()),
-        None => (0..0, format!("{grenze}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{id}\r\n")),
+    let (wo, neu) = match formularfeld(&rumpf, &grenze, name) {
+        Some(wo) => (wo, wert.to_string()),
+        None => (0..0, format!("{grenze}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{wert}\r\n")),
     };
     rumpf.splice(wo, neu.into_bytes());
+    rumpf
+}
+
+/// Haengt das Feld `name` vorn an, wenn das Formular es noch nicht hat
+fn formular_ergaenzen(mut rumpf: Vec<u8>, inhalt: &str, name: &str, wert: &str) -> Vec<u8> {
+    let Some(grenze) = grenze(inhalt) else { return rumpf };
+    if formularfeld(&rumpf, &grenze, name).is_some() {
+        return rumpf;
+    }
+    let neu = format!("{grenze}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{wert}\r\n");
+    rumpf.splice(0..0, neu.into_bytes());
     rumpf
 }
 
@@ -398,5 +431,47 @@ mod tests {
         let da = ["demo_01_man", "alba", "vera"].map(String::from);
         assert_eq!((stimme_waehlen(&da, Some("vera")), stimme_waehlen(&da, Some("weg"))), (Some("vera"), Some("alba")));
         assert_eq!((stimme_waehlen(&da[..1], None), stimme_waehlen(&[], None)), (Some("demo_01_man"), None));
+    }
+
+    #[test]
+    fn tinyasr_bekommt_immer_eine_sprache() {
+        let tiny = Tonmodell {
+            id: "tinyasr_fr_de_q4_0".into(),
+            familie: "tinyasr".into(),
+            name: "TinyASR".into(),
+            art: Tonart::Diktat,
+            sprachen: vec!["fr".into(), "de".into()],
+            groesse: 41_426_176,
+            aufgabe: "asr".into(),
+            dateien: Vec::new(),
+            im_fluss: false,
+            eigen: false,
+        };
+        let eigene = system::sprache();
+        assert_eq!(standardsprache(&tiny), if eigene == "de" { "de" } else { "fr" }, "Windows-Sprache, wenn das Paket sie kann");
+        let mit_eigener = Tonmodell { sprachen: vec![eigene.clone(), "zz".into()], ..tiny.clone() };
+        assert_eq!(standardsprache(&mit_eigener), eigene);
+        let andere: Vec<String> = ["fr", "de", "en", "it"].into_iter().filter(|s| *s != eigene).take(2).map(String::from).collect();
+        let fremd = Tonmodell { sprachen: andere.clone(), ..tiny.clone() };
+        assert_eq!(standardsprache(&fremd), andere[0], "sonst die erste des Pakets");
+
+        let datei = ("name=\"file\"; filename=\"a.wav\"", "RIFF");
+        let mit = ergaenzen(0, &tiny, INHALT, formular(&[datei, ("name=\"model\"", "tinyasr_fr_de_q4_0")]), Value::Null);
+        let sprache = formularfeld(&mit, "--XYZ", "language").unwrap();
+        assert_eq!(&mit[sprache], standardsprache(&tiny).as_bytes(), "ohne Angabe gilt die Sprache des Pakets");
+        let genannt = ergaenzen(0, &tiny, INHALT, formular(&[datei, ("name=\"language\"", "fr")]), Value::Null);
+        assert_eq!(&genannt[formularfeld(&genannt, "--XYZ", "language").unwrap()], b"fr", "Genanntes bleibt");
+
+        let json_ohne =
+            serde_json::from_slice::<Value>(&ergaenzen(0, &tiny, "application/json", Vec::new(), json!({"model": "x"}))).unwrap();
+        assert_eq!(felder::text(&json_ohne, "language"), standardsprache(&tiny));
+        let json_mit =
+            serde_json::from_slice::<Value>(&ergaenzen(0, &tiny, "application/json", Vec::new(), json!({"language": "de"}))).unwrap();
+        assert_eq!(felder::text(&json_mit, "language"), "de");
+
+        let cohere =
+            Tonmodell { id: "cohere_transcribe_2_nano_q8_0".into(), familie: "cohere_asr2".into(), aufgabe: "asr".into(), ..tiny.clone() };
+        let unveraendert = ergaenzen(0, &cohere, INHALT, formular(&[datei]), Value::Null);
+        assert!(formularfeld(&unveraendert, "--XYZ", "language").is_none(), "andere Modelle erkennen die Sprache selbst");
     }
 }

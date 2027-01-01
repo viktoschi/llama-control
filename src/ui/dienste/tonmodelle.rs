@@ -44,7 +44,7 @@ impl<'a> Eintrag<'a> {
 
     fn groesse(self) -> String {
         let gb = self.da.map(|m| m.groesse as f64 / 1e9).or(self.vorschlag.map(|v| v.gb)).unwrap_or_default();
-        format!("{gb:.1} GB").replace('.', ",")
+        if gb < 1.0 { format!("{:.0} MB", gb * 1000.0) } else { format!("{gb:.1} GB").replace('.', ",") }
     }
 
     /// Steht da, wenn man auf den Namen zeigt

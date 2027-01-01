@@ -124,8 +124,9 @@ Autostart: `Llama Control.lnk` im Autostart-Ordner, startet `LlamaControl.exe --
 - **Stimmen, Diktat und Musik:** audio.cpp liest vor, schreibt mit, singt und trennt Lieder in ihre Spuren. Im Reiter „audio.cpp“
   stehen die Modelle nach ihrem Zweck, jedes mit einem Knopf zum Herunterladen, Laden oder Entladen. Ist eine Stimme geladen, lässt
   sich dort wählen, wer vorliest, und gleich anhören; die Wahl gilt auch für Programme, die keine Stimme nennen. Bedient wird es im
-  Browser oder über die Weiche. Diktat nimmt WAV-Dateien an. Selbst umgewandelte Modelle (`audiocpp_gguf`), etwa ein eigenes
-  Training, brauchen nur im Modellordner zu liegen.
+  Browser oder über die Weiche. Diktat nimmt WAV-Dateien an. TinyASR (winzig, rechnet ohne Grafikkarte) erkennt die Sprache nicht
+  selbst; nennt ein Programm keine, setzt die Weiche die Sprache von Windows ein, sonst die erste des Pakets. Selbst umgewandelte
+  Modelle (`audiocpp_gguf`), etwa ein eigenes Training, brauchen nur im Modellordner zu liegen.
 - **Entladen bei Ruhe:** Kommt so lange keine Anfrage wie unter „Textmodell entladen nach“ eingestellt (Standard 30 Minuten), wird das
   Modell entladen. Gezählt werden auch Anfragen direkt an den llama-server (aus `/metrics`). Es betrifft nur Modelle, die
   diese Steuerung gestartet hat. ComfyUI und audio.cpp haben dafür eine eigene Zeit („Bild und Ton entladen nach“), gezählt

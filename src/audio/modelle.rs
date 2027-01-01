@@ -119,6 +119,22 @@ pub const VORSCHLAEGE: &[Vorschlag] = &[
         lizenz: "Apache 2.0",
     },
     Vorschlag {
+        id: "tinyasr_fr_de_q4_0",
+        name: "TinyASR Deutsch/Französisch",
+        art: Tonart::Diktat,
+        zweck: "Winzig (41 MB), rechnet ohne Grafikkarte: schreibt Deutsch und Französisch mit Satzzeichen",
+        gb: 0.0414,
+        lizenz: "GPL-3.0-or-later (Gewichte)",
+    },
+    Vorschlag {
+        id: "tinyasr_en_ru_uk_q4_0",
+        name: "TinyASR Englisch/Russisch",
+        art: Tonart::Diktat,
+        zweck: "Winzig (43 MB), rechnet ohne Grafikkarte: Englisch, Russisch und Ukrainisch mit Satzzeichen",
+        gb: 0.0427,
+        lizenz: "GPL-3.0-or-later (Gewichte)",
+    },
+    Vorschlag {
         id: "ace_music_v1_flash_q8_0",
         name: "ACE Music V1 Flash",
         art: Tonart::Musik,
@@ -184,7 +200,7 @@ fn im_ordner(modelle: &Path, beschreibungen: &Path) -> Vec<Tonmodell> {
         return Vec::new();
     }
     let familien: Vec<Value> = system::dateien_in(beschreibungen).filter_map(|p| json(&p)).collect();
-    let mut gefunden: Vec<Tonmodell> = begleiter.iter().filter_map(|p| paket(&json(p)?, &familien, modelle)).collect();
+    let mut gefunden: Vec<Tonmodell> = begleiter.iter().filter_map(|p| paket(&json(p)?, p, &familien, modelle)).collect();
     for datei in ggufs {
         let bekannt = |m: &Tonmodell| m.dateien.contains(datei) || datei.file_stem().is_some_and(|n| *n == *m.id);
         if !gefunden.iter().any(bekannt) {
@@ -203,22 +219,32 @@ fn im_fluss(familie: &Value) -> bool {
     felder::liste(familie, "modes").iter().any(|m| m == "streaming")
 }
 
-/// Mit audio.cpp heruntergeladen: Die Begleitdatei nennt Paket und Dateien
-fn paket(begleiter: &Value, familien: &[Value], ordner: &Path) -> Option<Tonmodell> {
+/// Mit audio.cpp heruntergeladen: Die Begleitdatei nennt Paket und Dateien. Aeltere Fassungen schreiben den Pfad ab
+/// dem Modellordner, neuere nur den Namen neben die Begleitdatei.
+fn paket(begleiter: &Value, begleiter_pfad: &Path, familien: &[Value], ordner: &Path) -> Option<Tonmodell> {
     let id = felder::text(begleiter, "package_id");
     let in_familie = |f: &Value| felder::liste(f, "packages").iter().find(|p| felder::text(p, "id") == id).cloned();
     let (f, beschreibung) = familien.iter().find_map(|f| Some((f, in_familie(f)?)))?;
     let art = Tonart::von(felder::text(f, "category"));
     let dateien = begleiter.get("files").and_then(Value::as_object);
+    let daneben = begleiter_pfad.parent().unwrap_or(ordner);
     Some(Tonmodell {
         id: id.into(),
         familie: felder::text(f, "family").into(),
         name: anzeigename(id, felder::text(f, "display_name"), felder::text(&beschreibung, "display_name")),
         art,
-        sprachen: sprachen(id, texte(f, "languages")),
+        sprachen: if felder::text(f, "family") == "tinyasr" {
+            sprachen_tinyasr(id).unwrap_or_else(|| sprachen(id, texte(f, "languages")))
+        } else {
+            sprachen(id, texte(f, "languages"))
+        },
         groesse: dateien.into_iter().flat_map(|d| d.values()).filter_map(|d| felder::zahl(d, "size")).sum(),
         aufgabe: aufgabe(id, art, &texte(f, "tasks")),
-        dateien: dateien.into_iter().flat_map(|d| d.keys()).map(|d| ordner.join(d)).collect(),
+        dateien: dateien
+            .into_iter()
+            .flat_map(|d| d.keys())
+            .map(|name| Some(ordner.join(name)).filter(|p| p.exists()).unwrap_or_else(|| daneben.join(name)))
+            .collect(),
         im_fluss: im_fluss(f),
         eigen: false,
     })
@@ -286,6 +312,18 @@ fn sprachen(id: &str, familie: Vec<String>) -> Vec<String> {
         Some((kurz, _)) => vec![kurz.to_string()],
         None => familie.into_iter().filter(|s| s != "language_agnostic").collect(),
     }
+}
+
+/// TinyASR hat ein Paket fuer mehrere Sprachen zugleich; welche, steht in seiner Kennung („tinyasr_fr_de_q4_0“ -> fr, de)
+fn sprachen_tinyasr(id: &str) -> Option<Vec<String>> {
+    let mut teile = id.strip_prefix("tinyasr_")?.split('_');
+    let sprachen: Vec<String> = teile
+        .by_ref()
+        .take_while(|t| !(t.starts_with('q') || t.starts_with('f')) || !t.chars().skip(1).any(|c| c.is_ascii_digit()))
+        .filter(|t| t.len() == 2 && t.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(String::from)
+        .collect();
+    (!sprachen.is_empty()).then_some(sprachen)
 }
 
 /// Unter welchem Namen wir ein Modell kennen, das im Browser geladen wurde: Dort heisst es manchmal anders, sein Pfad verraet es
@@ -425,6 +463,41 @@ pub mod tests {
         assert_eq!(a("qwen3_tts_voice_design_q8_0", Tonart::Stimme, &["clone", "design"]), "vdes");
         assert_eq!(a("chatterbox_q8_0", Tonart::Stimme, &["clone", "tts"]), "tts");
         assert_eq!((a("x", Tonart::Diktat, &[]), a("x", Tonart::Werkzeug, &["speaker"])), ("asr".into(), "spk".into()));
+    }
+
+    #[test]
+    fn tinyasr_sprachen_und_relative_dateien() {
+        let sprache = |id: &str| sprachen_tinyasr(id).unwrap_or_default();
+        assert_eq!(sprache("tinyasr_fr_de_q4_0"), ["fr", "de"]);
+        assert_eq!(sprache("tinyasr_en_ru_uk_q4_0"), ["en", "ru", "uk"]);
+        assert_eq!(sprache("tinyasr_en_ru_uk_f16"), ["en", "ru", "uk"]);
+        assert_eq!(sprache("tinyasr_en_fa_q4_0"), ["en", "fa"], "fa ist eine Sprache, f16 die Genauigkeit");
+        assert_eq!((sprache("tinyasr_zh_q4_0"), sprache("tinyasr_ar_q4_0")), (vec!["zh".into()], vec!["ar".into()]));
+        assert!(sprache("tinyasr").is_empty());
+
+        let ordner = std::env::temp_dir().join(format!("llama_control_tinyasr_{}", std::process::id()));
+        let schreiben = |pfad: &str, wert: &Value| {
+            let pfad = ordner.join(pfad);
+            std::fs::create_dir_all(pfad.parent().unwrap()).unwrap();
+            std::fs::write(pfad, wert.to_string()).unwrap();
+        };
+        schreiben(
+            "model_specs/tinyasr.json",
+            &json!({"family": "tinyasr", "display_name": "TinyASR", "category": "asr", "languages": ["de", "en", "fr"],
+                    "tasks": ["asr"], "modes": ["offline"], "packages": [{"id": "tinyasr_fr_de_q4_0"}]}),
+        );
+        // wie audio.cpp 0.9.10: die Begleitdatei liegt im Paketordner und nennt die Datei nur mit Namen
+        schreiben(
+            "models/TinyASR-GGUF/.audiocpp-package-tinyasr_fr_de_q4_0.json",
+            &json!({"package_id": "tinyasr_fr_de_q4_0", "files": {"tinyasr-fr-de-q4_0.gguf": {"size": 41}}}),
+        );
+        std::fs::write(ordner.join("models/TinyASR-GGUF/tinyasr-fr-de-q4_0.gguf"), b"GGUF").unwrap();
+        let alle = im_ordner(&ordner.join("models"), &ordner.join("model_specs"));
+        let datei = ordner.join("models/TinyASR-GGUF/tinyasr-fr-de-q4_0.gguf");
+        let gesehen = alle.first().map(|m| (m.id.as_str(), m.sprachen.clone(), m.dateien.clone()));
+        let _ = std::fs::remove_dir_all(&ordner);
+        assert_eq!(alle.len(), 1);
+        assert_eq!(gesehen, Some(("tinyasr_fr_de_q4_0", vec!["fr".into(), "de".into()], vec![datei])));
     }
 
     #[test]

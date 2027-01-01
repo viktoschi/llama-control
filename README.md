@@ -48,7 +48,9 @@ endpoint for all your models.** It also runs ComfyUI for images and videos and a
   missing models into the right folders and open the template in the browser.
 - **Speech, transcription, singing and music** through [audio.cpp](https://github.com/0xShug0/audio.cpp). One tab lists models by purpose,
   each with a button to download, load or unload it. Pick a voice and listen to it; programs that don't name one get the same voice.
-  Use the models in its web page or with the OpenAI endpoints for speech and transcription (WAV files).
+  Use the models in its web page or with the OpenAI endpoints for speech and transcription (WAV files). TinyASR is tiny and runs
+  without a GPU; it does not detect the language, so if a program names none, the proxy fills in the Windows language or the
+  first language of the pack.
 - **One GPU for everything.** Language model, ComfyUI and audio.cpp make room for each other. Work that has started is finished first.
 - **Installs and updates llama.cpp, LiteLLM, ComfyUI, audio.cpp and itself** with one click.
 - **Can be controlled by AI agents** through a built-in MCP server.

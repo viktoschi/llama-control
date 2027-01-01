@@ -557,6 +557,7 @@ fn audio_reiter(p: &mut Probe, ordner: &Path) {
     let anzahl = |name: &str| p.finden(name).len();
     assert_eq!(anzahl("Chatterbox"), anzahl("Pocket TTS Deutsch"), "vorgeschlagen und vorhanden: trotzdem nur einmal");
     assert!(p.sichtbar("ACE Music V1 Flash herunterladen") && !p.sichtbar("Chatterbox herunterladen"));
+    assert!(p.sichtbar("TinyASR Deutsch/Französisch herunterladen") && p.sichtbar("41 MB"), "winzige Modelle stehen in MB");
     assert!(p.sichtbar("Meine Stimme laden") && !p.sichtbar("Anhören"), "selbst umgewandelt, noch nicht geladen");
     p.klick("Meine Stimme laden");
     p.warten_bis("Fehler in der Zeile", |p| p.mit_text("audio.cpp startet nicht"));
